@@ -104,6 +104,7 @@ class FakeOmnigent:
         self.refresh_calls = 0
         self.revoked: list[str] = []
         self.next_status: tuple[int, dict[str, str]] | None = None
+        self.stream_delay = 0.0  # seconds before a session stream's response is prepared
         self.default_reply: Reply | None = None  # used when a session has no queued reply
         self.tickets: dict[str, dict[str, Any]] = {}
         self._streams: dict[str, list[asyncio.Queue[Any]]] = {}
@@ -469,6 +470,8 @@ class FakeOmnigent:
     async def _stream(self, request: web.Request) -> web.StreamResponse:
         self._user(request)
         session = self._session(request)
+        if self.stream_delay:
+            await asyncio.sleep(self.stream_delay)
         queue: asyncio.Queue[Any] = asyncio.Queue()
         self._streams.setdefault(session.id, []).append(queue)
         response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})

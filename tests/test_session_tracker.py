@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 
@@ -19,11 +20,12 @@ from custom_components.omnigent.const import (
 from custom_components.omnigent.omnigent_api import (
     Credentials,
     HostOffline,
+    OmnigentApiError,
     OmnigentClient,
     TokenSource,
 )
 from custom_components.omnigent.policy import Policy, PolicyDenied
-from custom_components.omnigent.session_tracker import SessionTracker
+from custom_components.omnigent.session_tracker import SessionTracker, TurnHandle, TurnState
 
 from .fake_omnigent import FakeOmnigent, Reply
 
@@ -264,3 +266,134 @@ async def test_read_session_checks_policy(tracker: SessionTracker, omnigent: Fak
     private = omnigent.add_session(project_id="proj-private")
     with pytest.raises(PolicyDenied):
         await tracker.read_session(private.id)
+
+
+async def test_cancelled_start_turn_leaves_no_ghost_turn(
+    tracker: SessionTracker, omnigent: FakeOmnigent
+) -> None:
+    sid = await tracker.start_session("agent-claude")
+    omnigent.stream_delay = 0.5
+    task = asyncio.create_task(tracker.start_turn(sid, "never sent", origin="action"))
+    await until(lambda: bool(tracker.active_turns))
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert tracker.active_turns == []
+    assert omnigent.sessions[sid].events == []
+
+    omnigent.stream_delay = 0.0
+    omnigent.queue_reply(sid, Reply(deltas=["mine"]))
+    handle = await tracker.start_turn(sid, "real", origin="action")
+    assert await handle.wait(5)
+    assert handle.state.text == "mine"
+    await until(lambda: omnigent.stream_count(sid) == 0)
+
+
+async def test_reply_finished_while_stream_is_down_completes_after_reconnect(
+    tracker: SessionTracker, omnigent: FakeOmnigent, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sid = await tracker.start_session("agent-claude")
+    handle = await tracker.start_turn(sid, "slow job", origin="action")  # no reply scripted
+    snapshots_seen = 0
+    original = tracker._client.get_session
+
+    async def counting_get_session(session_id: str):  # type: ignore[no-untyped-def]
+        nonlocal snapshots_seen
+        info = await original(session_id)
+        snapshots_seen += 1
+        return info
+
+    monkeypatch.setattr(tracker._client, "get_session", counting_get_session)
+    omnigent.drop_streams(sid)
+    # The catch-up before the backoff sleep has seen the session still running.
+    await until(lambda: snapshots_seen >= 1)
+    omnigent.add_assistant_item(sid, "finished while away")
+    omnigent.sessions[sid].status = "idle"
+    assert await handle.wait(5)
+    assert (handle.state.status, handle.state.text) == ("completed", "finished while away")
+
+
+async def test_catch_up_ignores_turns_registered_while_it_awaits(
+    tracker: SessionTracker, omnigent: FakeOmnigent, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sid = await tracker.start_session("agent-claude")
+    sent = await tracker.start_turn(sid, "first", origin="action")  # no reply scripted
+    unsent = TurnHandle(
+        TurnState(
+            handle="unsent",
+            session_id=sid,
+            agent_name="Claude",
+            origin="action",
+            started_at=time.time(),
+        )
+    )
+    assert [t["handle"] for t in tracker._data()["turns"]] == [sent.handle]
+    omnigent.add_assistant_item(sid, "old reply")
+    omnigent.sessions[sid].status = "idle"
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    original = tracker._client.latest_assistant_text
+
+    async def gated(session_id: str, **kwargs: Any) -> str | None:
+        entered.set()
+        await release.wait()
+        return await original(session_id, **kwargs)
+
+    monkeypatch.setattr(tracker._client, "latest_assistant_text", gated)
+    catch_up = asyncio.create_task(tracker._catch_up(sid))
+    await entered.wait()
+    tracker._register(unsent)
+    release.set()
+    await catch_up
+    assert (sent.state.status, sent.state.text) == ("completed", "old reply")
+    assert unsent.state.status == "running"
+    assert tracker.active_turns == [unsent.state]
+    assert tracker._data()["turns"] == []
+
+
+async def test_closed_tracker_refuses_new_work(
+    tracker: SessionTracker, omnigent: FakeOmnigent
+) -> None:
+    sid = await tracker.start_session("agent-claude")
+    await tracker.async_shutdown()
+    with pytest.raises(OmnigentApiError, match="closed"):
+        await tracker.start_turn(sid, "hi", origin="action")
+    with pytest.raises(OmnigentApiError, match="closed"):
+        await tracker.start_session("agent-claude")
+    assert omnigent.stream_count(sid) == 0
+    assert tracker.snapshot()["open_streams"] == []
+    assert omnigent.sessions[sid].events == []
+
+
+async def test_shutdown_during_start_turn_sends_nothing(
+    tracker: SessionTracker, omnigent: FakeOmnigent
+) -> None:
+    sid = await tracker.start_session("agent-claude")
+    omnigent.stream_delay = 0.5
+    task = asyncio.create_task(tracker.start_turn(sid, "hi", origin="action"))
+    await until(lambda: bool(tracker.active_turns))
+    await tracker.async_shutdown()
+    with pytest.raises(OmnigentApiError, match="closed"):
+        await task
+    assert tracker.active_turns == []
+    assert omnigent.sessions[sid].events == []
+    assert tracker.snapshot()["open_streams"] == []
+
+
+async def test_shutdown_during_session_lookup_registers_nothing(
+    tracker: SessionTracker, omnigent: FakeOmnigent, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sid = await tracker.start_session("agent-claude")
+    original = tracker._client.get_session
+
+    async def get_then_shutdown(session_id: str):  # type: ignore[no-untyped-def]
+        info = await original(session_id)
+        await tracker.async_shutdown()
+        return info
+
+    monkeypatch.setattr(tracker._client, "get_session", get_then_shutdown)
+    with pytest.raises(OmnigentApiError, match="closed"):
+        await tracker.start_turn(sid, "hi", origin="action")
+    assert tracker.active_turns == []
+    assert omnigent.stream_count(sid) == 0

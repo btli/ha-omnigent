@@ -144,6 +144,7 @@ class TurnHandle:
 class _Stream:
     connected: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task[None] | None = None
+    catch_up_task: asyncio.Task[None] | None = None
     closing: bool = False
 
 
@@ -179,6 +180,7 @@ class SessionTracker:
         self._turn_listeners: list[Callable[[TurnState], None]] = []
         self._approval_listeners: list[Callable[[dict[str, str]], None]] = []
         self._unsub_limits: CALLBACK_TYPE | None = None
+        self._closed = False
 
     # ---- lifecycle -------------------------------------------------------
 
@@ -201,15 +203,25 @@ class SessionTracker:
         )
 
     async def async_shutdown(self) -> None:
+        self._closed = True
         if self._unsub_limits is not None:
             self._unsub_limits()
             self._unsub_limits = None
-        tasks = [stream.task for stream in self._streams.values() if stream.task is not None]
+        tasks = [
+            task
+            for stream in self._streams.values()
+            for task in (stream.task, stream.catch_up_task)
+            if task is not None
+        ]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         self._streams.clear()
         await self._store.async_save(self._data())
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise OmnigentApiError("Omnigent tracker is closed")
 
     # ---- queries ---------------------------------------------------------
 
@@ -274,6 +286,7 @@ class SessionTracker:
     # ---- sessions --------------------------------------------------------
 
     async def start_session(self, agent_id: str, *, title: str | None = None) -> str:
+        self._ensure_open()
         launch = self.policy.agent_launch(agent_id)
         assert self.policy.home_project_id is not None  # agent_launch guarantees it
         session_id = await self._client.create_session(
@@ -345,7 +358,9 @@ class SessionTracker:
     async def start_turn(
         self, session_id: str, text: str, *, origin: str, satellite_id: str | None = None
     ) -> TurnHandle:
+        self._ensure_open()
         info = await self._client.get_session(session_id)
+        self._ensure_open()
         created_at = self._created.get(session_id)
         self.policy.check_message(
             project_id=info.project_id,
@@ -368,11 +383,12 @@ class SessionTracker:
         )
         handle = TurnHandle(state)
         self._register(handle)
-        connected = self._ensure_stream(session_id)
-        with contextlib.suppress(TimeoutError):
-            async with asyncio.timeout(STREAM_CONNECT_TIMEOUT):
-                await connected.wait()
         try:
+            connected = self._ensure_stream(session_id)
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(STREAM_CONNECT_TIMEOUT):
+                    await connected.wait()
+            self._ensure_open()
             state.item_id = await self._client.send_message(session_id, text)
         except BaseException:
             self._unregister(handle)
@@ -503,6 +519,10 @@ class SessionTracker:
 
     @callback
     def _ensure_stream(self, session_id: str, *, catch_up_first: bool = False) -> asyncio.Event:
+        if self._closed:
+            connected = asyncio.Event()
+            connected.set()
+            return connected
         stream = self._streams.get(session_id)
         if stream is None or stream.closing or stream.task is None or stream.task.done():
             stream = _Stream()
@@ -512,6 +532,22 @@ class SessionTracker:
                 f"{DOMAIN} stream {session_id}",
             )
         return stream.connected
+
+    @callback
+    def _on_connected(self, session_id: str, stream: _Stream) -> None:
+        """Stream is live: release waiters, then reconcile with the server's snapshot."""
+        stream.connected.set()
+        self._cancel_catch_up(stream)
+        if not self._closed:
+            stream.catch_up_task = self._hass.async_create_background_task(
+                self._catch_up(session_id), f"{DOMAIN} catch-up {session_id}"
+            )
+
+    @staticmethod
+    def _cancel_catch_up(stream: _Stream) -> None:
+        if stream.catch_up_task is not None and stream.catch_up_task is not asyncio.current_task():
+            stream.catch_up_task.cancel()
+        stream.catch_up_task = None
 
     @callback
     def _close_stream_if_idle(self, session_id: str) -> None:
@@ -554,7 +590,10 @@ class SessionTracker:
                 stream.connected.clear()
                 try:
                     async with contextlib.aclosing(
-                        self._client.stream_events(session_id, on_connected=stream.connected.set)
+                        self._client.stream_events(
+                            session_id,
+                            on_connected=lambda: self._on_connected(session_id, stream),
+                        )
                     ) as events:
                         async for event in events:
                             delay = 1.0
@@ -570,6 +609,7 @@ class SessionTracker:
                     return
                 except OmnigentApiError as err:
                     _LOGGER.debug("Stream for %s ended: %s", session_id, err)
+                self._cancel_catch_up(stream)
                 stream.connected.set()  # don't hold up start_turn while backing off
                 await self._catch_up(session_id)
                 if self._idle(session_id):
@@ -578,24 +618,31 @@ class SessionTracker:
                 delay = min(delay * 2, STREAM_BACKOFF_CAP)
         finally:
             stream.closing = True
+            self._cancel_catch_up(stream)
             stream.connected.set()
             if self._streams.get(session_id) is stream:
                 del self._streams[session_id]
 
     async def _catch_up(self, session_id: str) -> None:
-        """After a dropped stream or a restart, finish turns the server already answered."""
-        running = self._running.get(session_id)
-        if not running:
+        """Finish sent turns the server already answered (after a drop, restart or reconnect)."""
+        sent = [h for h in self._running.get(session_id, []) if h.state.item_id is not None]
+        if not sent:
             return
+
+        def still_running() -> list[TurnHandle]:
+            running = self._running.get(session_id, [])
+            return [h for h in sent if h in running]
+
         try:
             info = await self._client.get_session(session_id)
             if info.status == "failed":
-                self._finish_all(session_id, "failed", error="The session failed")
+                for handle in still_running():
+                    self._finish(handle, "failed", error="The session failed")
                 return
             if info.status != "idle":
                 return
             text = await self._client.latest_assistant_text(
-                session_id, after_item_id=running[-1].state.item_id
+                session_id, after_item_id=sent[-1].state.item_id
             )
         except NotFound:
             self._finish_all(session_id, "failed", error="The session no longer exists")
@@ -609,7 +656,9 @@ class SessionTracker:
             return
         if text is None:
             return  # idle but no reply after ours yet; keep following
-        self._finish_all(session_id, "completed", text=text)
+        remaining = still_running()
+        for index, handle in enumerate(remaining):
+            self._finish(handle, "completed", text=text if index == len(remaining) - 1 else None)
 
     # ---- persistence -----------------------------------------------------
 
@@ -617,9 +666,11 @@ class SessionTracker:
         return {
             "created": self._created,
             "conversations": self._conversations,
-            "turns": [state.as_dict() for state in self.active_turns],
+            "turns": [s.as_dict() for s in self.active_turns if s.item_id is not None],
         }
 
     @callback
     def _save(self) -> None:
+        if self._closed:
+            return
         self._store.async_delay_save(self._data, 1)
