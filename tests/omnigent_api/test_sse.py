@@ -41,6 +41,16 @@ async def test_frames_split_across_chunks_and_done() -> None:
     assert events == [TextDelta("Hel"), TextDelta("lo")]
 
 
+async def test_multibyte_characters_split_across_chunks_stay_intact() -> None:
+    raw = 'event: response.output_text.delta\ndata: {"delta": "café ✓"}\n\n'.encode()
+    inside_two_byte = raw.index("é".encode()) + 1
+    inside_three_byte = raw.index("✓".encode()) + 2
+    events = await _collect(
+        raw[:inside_two_byte], raw[inside_two_byte:inside_three_byte], raw[inside_three_byte:]
+    )
+    assert events == [TextDelta("café ✓")]
+
+
 async def test_ignores_bad_json_data_without_event_and_unknown_types() -> None:
     raw = (
         b'data: {"orphan": true}\n\n'

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import json
 import logging
 from collections.abc import AsyncIterable, AsyncIterator, Mapping
@@ -117,8 +118,10 @@ async def iter_sse_events(chunks: AsyncIterable[bytes]) -> AsyncIterator[StreamE
     """Decode ``event:`` / ``data:`` frames; stop at ``data: [DONE]``."""
     buffer = ""
     event_type: str | None = None
+    # Incremental decoder: a multi-byte character split across chunks is kept whole.
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     async for chunk in chunks:
-        buffer += chunk.decode("utf-8", errors="replace")
+        buffer += decoder.decode(chunk)
         while "\n" in buffer:
             line, buffer = buffer.split("\n", 1)
             line = line.rstrip("\r")
