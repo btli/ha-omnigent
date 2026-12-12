@@ -71,6 +71,7 @@ class TurnState:
     finished_at: float | None = None
     background: bool = False
     skip_finishes: int = 0
+    sent: bool = False  # the server accepted the message; item_id may still be None
 
     @property
     def done(self) -> bool:
@@ -82,7 +83,10 @@ class TurnState:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> TurnState:
         names = {f.name for f in fields(cls)}
-        return cls(**{key: value for key, value in data.items() if key in names})
+        state = cls(**{key: value for key, value in data.items() if key in names})
+        if "sent" not in data and state.item_id is not None:
+            state.sent = True  # saved before turns recorded the flag
+        return state
 
 
 class TurnHandle:
@@ -390,6 +394,7 @@ class SessionTracker:
                     await connected.wait()
             self._ensure_open()
             state.item_id = await self._client.send_message(session_id, text)
+            state.sent = True
         except BaseException:
             self._unregister(handle)
             raise
@@ -625,7 +630,7 @@ class SessionTracker:
 
     async def _catch_up(self, session_id: str) -> None:
         """Finish sent turns the server already answered (after a drop, restart or reconnect)."""
-        sent = [h for h in self._running.get(session_id, []) if h.state.item_id is not None]
+        sent = [h for h in self._running.get(session_id, []) if h.state.sent]
         if not sent:
             return
 
@@ -666,7 +671,7 @@ class SessionTracker:
         return {
             "created": self._created,
             "conversations": self._conversations,
-            "turns": [s.as_dict() for s in self.active_turns if s.item_id is not None],
+            "turns": [s.as_dict() for s in self.active_turns if s.sent],
         }
 
     @callback

@@ -397,3 +397,41 @@ async def test_shutdown_during_session_lookup_registers_nothing(
         await tracker.start_turn(sid, "hi", origin="action")
     assert tracker.active_turns == []
     assert omnigent.stream_count(sid) == 0
+
+
+async def test_turn_without_item_id_still_catches_up_after_stream_drop(
+    tracker: SessionTracker, omnigent: FakeOmnigent
+) -> None:
+    omnigent.omit_item_id = True
+    sid = await tracker.start_session("agent-claude")
+    omnigent.queue_reply(sid, Reply(deltas=["po"], final="pong", drop_stream=True))
+    handle = await tracker.start_turn(sid, "ping", origin="action")
+    assert handle.state.item_id is None
+    assert handle.state.sent
+    assert await handle.wait(5)
+    assert (handle.state.status, handle.state.text) == ("completed", "pong")
+
+
+async def test_restart_resumes_a_turn_without_item_id(
+    hass: HomeAssistant,
+    tracker: SessionTracker,
+    omnigent: FakeOmnigent,
+    entry_options: dict[str, Any],
+    auth_failures: list[bool],
+) -> None:
+    omnigent.omit_item_id = True
+    sid = await tracker.start_session("agent-claude")
+    sent = await tracker.start_turn(sid, "long job", origin="voice")
+    assert sent.state.item_id is None
+    assert [t["handle"] for t in tracker._data()["turns"]] == [sent.handle]
+    await tracker.async_shutdown()
+    omnigent.add_assistant_item(sid, "all done")
+    omnigent.sessions[sid].status = "idle"
+
+    finished = async_capture_events(hass, EVENT_TURN_FINISHED)
+    restarted = make_tracker(hass, omnigent, entry_options, auth_failures)
+    await restarted.async_load()
+    await until(lambda: bool(finished))
+    assert finished[0].data["summary"] == "all done"
+    assert finished[0].data["background"] is True
+    await restarted.async_shutdown()

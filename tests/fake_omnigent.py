@@ -104,6 +104,9 @@ class FakeOmnigent:
         self.refresh_calls = 0
         self.revoked: list[str] = []
         self.next_status: tuple[int, dict[str, str]] | None = None
+        self.omit_item_id = (
+            False  # answer a posted message with pending_id, as a starting session does
+        )
         self.stream_delay = 0.0  # seconds before a session stream's response is prepared
         self.default_reply: Reply | None = None  # used when a session has no queued reply
         self.tickets: dict[str, dict[str, Any]] = {}
@@ -423,6 +426,10 @@ class FakeOmnigent:
             task = asyncio.create_task(self._play(session, reply))
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
+        if self.omit_item_id:
+            return web.json_response(
+                {"queued": True, "pending_id": f"pending-{item_id}"}, status=202
+            )
         return web.json_response({"queued": True, "item_id": item_id}, status=202)
 
     async def _play(self, session: FakeSession, reply: Reply) -> None:
