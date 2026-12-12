@@ -11,7 +11,13 @@ from urllib.parse import urlsplit
 
 import aiohttp
 import voluptuous as vol
-from homeassistant.config_entries import SOURCE_REAUTH, ConfigFlow, ConfigFlowResult
+from homeassistant.config_entries import (
+    SOURCE_REAUTH,
+    ConfigEntry,
+    ConfigFlow,
+    ConfigFlowResult,
+    OptionsFlow,
+)
 from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
@@ -30,12 +36,19 @@ from .omnigent_api import (
     probe_auth_mode,
     start_login,
 )
+from .options_flow import OmnigentOptionsFlow
 
 
 class OmnigentConfigFlow(ConfigFlow, domain=DOMAIN):
     """Sign in to an Omnigent server as the user."""
 
     VERSION = 1
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlow:
+        """Return the options flow."""
+        return OmnigentOptionsFlow()
 
     def __init__(self) -> None:
         self._server_url: str | None = None
