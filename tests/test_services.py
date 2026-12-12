@@ -32,7 +32,7 @@ async def test_start_session_then_send_and_wait(
 
     status = await _call(hass, "get_status", {"handle": sent["handle"]})
     assert status["status"] == "completed"
-    assert status["pending_approval"] is False
+    assert status["pending_approvals"] == 0
 
 
 async def test_send_message_to_agent_without_waiting(
@@ -51,6 +51,10 @@ async def test_get_status_for_allowed_session(
     omnigent.add_assistant_item(ops.id, "green")
     status = await _call(hass, "get_status", {"session_id": ops.id})
     assert (status["status"], status["reply"]) == ("idle", "green")
+    assert status["pending_approvals"] == 0
+    ops.pending_approvals = 2
+    status = await _call(hass, "get_status", {"session_id": ops.id})
+    assert status["pending_approvals"] == 2
 
 
 @pytest.mark.parametrize(

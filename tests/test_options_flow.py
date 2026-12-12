@@ -111,3 +111,13 @@ async def test_unknown_notify_service(hass: HomeAssistant, loaded_entry: MockCon
     )
     await hass.async_block_till_done()
     assert loaded_entry.options[OPT_NOTIFY] == "phone"
+
+
+async def test_aborts_when_the_entry_is_not_loaded(
+    hass: HomeAssistant, omnigent: FakeOmnigent, loaded_entry: MockConfigEntry
+) -> None:
+    await hass.config_entries.async_unload(loaded_entry.entry_id)
+    await hass.async_block_till_done()
+    result = await hass.config_entries.options.async_init(loaded_entry.entry_id)
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "not_loaded"

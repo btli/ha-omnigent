@@ -113,6 +113,26 @@ async def test_same_conversation_reuses_the_session(
     assert len(omnigent.created_payloads) == 1
 
 
+async def test_different_users_do_not_share_a_session(
+    hass: HomeAssistant, omnigent: FakeOmnigent, loaded_entry: MockConfigEntry
+) -> None:
+    omnigent.default_reply = Reply(deltas=["ok"])
+    await _ask(hass, loaded_entry, "one", context=Context(user_id="user-a"))
+    await _ask(hass, loaded_entry, "two", context=Context(user_id="user-b"))
+    assert len(omnigent.created_payloads) == 2
+    await _ask(hass, loaded_entry, "three", context=Context(user_id="user-a"))
+    assert len(omnigent.created_payloads) == 2
+
+
+async def test_voice_requests_share_the_recent_session(
+    hass: HomeAssistant, omnigent: FakeOmnigent, loaded_entry: MockConfigEntry
+) -> None:
+    omnigent.default_reply = Reply(deltas=["ok"])
+    await _ask(hass, loaded_entry, "one")
+    await _ask(hass, loaded_entry, "two")
+    assert len(omnigent.created_payloads) == 1
+
+
 async def test_deleted_session_is_replaced_once(
     hass: HomeAssistant, omnigent: FakeOmnigent, loaded_entry: MockConfigEntry
 ) -> None:

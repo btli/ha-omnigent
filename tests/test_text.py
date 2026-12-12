@@ -39,3 +39,10 @@ def test_replies() -> None:
         failure_reply("Claude", "untracked")
         == "Claude is still working; check Omnigent for the result."
     )
+
+
+def test_failure_reply_is_capped_for_speech() -> None:
+    reply = failure_reply("Claude", "failed", "x" * 10 + " word" * 200)
+    assert len(reply) <= 300
+    assert reply.startswith("Claude ran into a problem: xxxxxxxxxx word")
+    assert len(failure_reply("Claude", "failed", "y" * 1000)) <= 300

@@ -64,3 +64,22 @@ async def test_unreachable_server_retries(
     entry.add_to_hass(hass)
     await hass.config_entries.async_setup(entry.entry_id)
     assert entry.state is ConfigEntryState.SETUP_RETRY
+
+
+async def test_removing_the_entry_deletes_the_tracker_store(
+    hass: HomeAssistant,
+    omnigent: FakeOmnigent,
+    loaded_entry: MockConfigEntry,
+    hass_storage: dict,
+) -> None:
+    await hass.services.async_call(
+        DOMAIN, "start_session", {"agent": "claude"}, blocking=True, return_response=True
+    )
+    await hass.config_entries.async_unload(loaded_entry.entry_id)
+    await hass.async_block_till_done()
+    key = f"{DOMAIN}.{loaded_entry.entry_id}.tracker"
+    assert key in hass_storage
+
+    await hass.config_entries.async_remove(loaded_entry.entry_id)
+    await hass.async_block_till_done()
+    assert key not in hass_storage

@@ -14,6 +14,7 @@ from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers import llm
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.typing import ConfigType
 
 from .announcer import Announcer
@@ -23,6 +24,7 @@ from .const import (
     DEFAULT_TRACK_LIMIT,
     DOMAIN,
     OPT_TRACK_LIMIT,
+    STORE_VERSION,
 )
 from .coordinator import OmnigentCoordinator
 from .llm_api import OmnigentLLMApi
@@ -116,6 +118,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: OmnigentConfigEntry) -> 
         coordinator=coordinator,
     )
     await coordinator.async_config_entry_first_refresh()
+    # Keep polling even when no entity listens (the "Connected" entity is optional).
+    entry.async_on_unload(coordinator.async_add_listener(lambda: None))
     entry.async_on_unload(
         llm.async_register_api(
             hass,
@@ -144,6 +148,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: OmnigentConfigEntry) ->
 async def async_remove_entry(hass: HomeAssistant, entry: OmnigentConfigEntry) -> None:
     """Revoke the sign-in grant and clear the expiry warning when the entry is deleted."""
     ir.async_delete_issue(hass, DOMAIN, issue_id(entry))
+    await Store(hass, STORE_VERSION, f"{DOMAIN}.{entry.entry_id}.tracker").async_remove()
     refresh = entry.data.get(CONF_REFRESH_TOKEN)
     if not isinstance(refresh, str) or not refresh:
         return

@@ -31,6 +31,7 @@
     },
     "abort": {
       "already_configured": "This Omnigent account is already set up.",
+      "already_in_progress": "Sign-in for this server is already in progress.",
       "cannot_connect": "Can't reach the server.",
       "login_failed": "Home Assistant couldn't start signing in.",
       "reauth_successful": "Signed in again.",
@@ -61,7 +62,10 @@
       }
     },
     "error": { "unknown_notify": "No notify service by that name." },
-    "abort": { "cannot_connect": "Can't reach the server." }
+    "abort": {
+      "cannot_connect": "Can't reach the server.",
+      "not_loaded": "Omnigent isn't connected right now. Try again once the integration has loaded."
+    }
   },
   "config_subentries": {
     "conversation": {

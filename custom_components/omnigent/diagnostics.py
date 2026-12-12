@@ -7,12 +7,12 @@ from typing import TYPE_CHECKING, Any
 from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.core import HomeAssistant
 
-from .const import CONF_REFRESH_TOKEN, CONF_TOKEN
+from .const import CONF_REFRESH_TOKEN, CONF_SERVER_URL, CONF_TOKEN
 
 if TYPE_CHECKING:
     from . import OmnigentConfigEntry
 
-TO_REDACT = {CONF_TOKEN, CONF_REFRESH_TOKEN, "user_id"}
+TO_REDACT = {CONF_TOKEN, CONF_REFRESH_TOKEN, CONF_SERVER_URL, "user_id", "unique_id", "title"}
 
 
 async def async_get_config_entry_diagnostics(

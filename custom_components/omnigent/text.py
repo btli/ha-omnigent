@@ -47,5 +47,6 @@ def holding_reply(agent_name: str) -> str:
 def failure_reply(agent_name: str, status: str, error: str | None = None) -> str:
     base = _FAILURES.get(status, "{agent} didn't finish").format(agent=agent_name)
     if error and status == "failed":
-        return f"{base}: {error}."
+        room = max(SPOKEN_SUMMARY_LIMIT - len(base) - 3, 20)  # ": " and the final "."
+        return f"{base}: {summarize_for_speech(error, room)}."
     return f"{base}."

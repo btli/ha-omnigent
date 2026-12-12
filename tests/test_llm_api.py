@@ -11,10 +11,10 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 from .fake_omnigent import FakeOmnigent, Reply
 
 
-def _context(device_id: str | None = None) -> llm.LLMContext:
+def _context(device_id: str | None = None, user_id: str | None = None) -> llm.LLMContext:
     return llm.LLMContext(
         platform="test",
-        context=Context(),
+        context=Context(user_id=user_id),
         language="en",
         assistant="conversation",
         device_id=device_id,
@@ -22,9 +22,14 @@ def _context(device_id: str | None = None) -> llm.LLMContext:
 
 
 async def _call(
-    hass: HomeAssistant, entry: MockConfigEntry, tool: str, args: dict, device_id: str | None = None
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    tool: str,
+    args: dict,
+    device_id: str | None = None,
+    user_id: str | None = None,
 ):
-    api = await llm.async_get_api(hass, f"omnigent-{entry.entry_id}", _context(device_id))
+    api = await llm.async_get_api(hass, f"omnigent-{entry.entry_id}", _context(device_id, user_id))
     return await api.async_call_tool(llm.ToolInput(tool_name=tool, tool_args=args))
 
 
@@ -43,6 +48,29 @@ async def test_ask_answers_inline_and_reuses_the_agent_session(
     assert len(omnigent.created_payloads) == 1
 
 
+async def test_ask_keeps_users_in_separate_sessions(
+    hass: HomeAssistant, omnigent: FakeOmnigent, loaded_entry: MockConfigEntry
+) -> None:
+    omnigent.default_reply = Reply(deltas=["pong"])
+    for user_id in ("user-a", "user-b", "user-a"):
+        await _call(
+            hass,
+            loaded_entry,
+            "ask_omnigent",
+            {"target": "Claude", "request": "ping"},
+            user_id=user_id,
+        )
+    assert len(omnigent.created_payloads) == 2
+
+
+async def test_read_only_tools_say_they_do_not_control_the_home(
+    hass: HomeAssistant, loaded_entry: MockConfigEntry
+) -> None:
+    api = await llm.async_get_api(hass, f"omnigent-{loaded_entry.entry_id}", _context())
+    for tool in api.tools:
+        assert "control the home" in tool.description
+
+
 async def test_ask_without_waiting_then_status(
     hass: HomeAssistant, omnigent: FakeOmnigent, loaded_entry: MockConfigEntry
 ) -> None:
@@ -56,6 +84,7 @@ async def test_ask_without_waiting_then_status(
     assert handle is not None
     status = await _call(hass, loaded_entry, "get_omnigent_status", {"handle": started["handle"]})
     assert status["status"] in ("running", "completed")
+    assert status["pending_approvals"] == 0
 
 
 async def test_list_shows_only_reachable_targets(

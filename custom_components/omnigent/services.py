@@ -147,7 +147,7 @@ async def _get_status(call: ServiceCall) -> ServiceResponse:
             raise ServiceValidationError("Unknown request handle; it may have expired.")
         return {
             **_turn_response(tracker, state),
-            "pending_approval": state.session_id in tracker.approvals,
+            "pending_approvals": int(state.session_id in tracker.approvals),
         }
     session_id = call.data.get(ATTR_SESSION_ID)
     if session_id is None:
@@ -159,7 +159,7 @@ async def _get_status(call: ServiceCall) -> ServiceResponse:
             "session_id": session_id,
             "status": info.status,
             "reply": text[:LLM_REPLY_LIMIT] if text else None,
-            "pending_approval": info.pending_approvals > 0 or session_id in tracker.approvals,
+            "pending_approvals": info.pending_approvals or int(session_id in tracker.approvals),
             "url": tracker.session_url(session_id),
         }
 

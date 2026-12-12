@@ -137,7 +137,7 @@ class OmnigentConversationEntity(conversation.ConversationEntity):
         for attempt in (1, 2):
             session_id = await tracker.session_for_conversation(
                 conversation_id=chat_log.conversation_id,
-                scope=self._subentry.subentry_id,
+                scope=f"{self._subentry.subentry_id}:{user_input.context.user_id or 'voice'}",
                 agent_id=agent_id,
                 idle_seconds=idle_seconds,
             )

@@ -60,7 +60,9 @@ class _OmnigentTool(llm.Tool):
 
 class ListTargetsTool(_OmnigentTool):
     name = "list_omnigent_targets"
-    description = "List the Omnigent agents and sessions Home Assistant may use."
+    description = (
+        "List the Omnigent agents and sessions Home Assistant may use. Does not control the home."
+    )
     parameters = vol.Schema({})
 
     async def async_call(
@@ -106,11 +108,12 @@ class AskTool(_OmnigentTool):
 
         async def work() -> JsonObjectType:
             tracker = self._tracker
+            user_id = llm_context.context.user_id if llm_context.context else None
             agent_id = tracker.policy.find_agent(args["target"])
             if agent_id is not None:
                 session_id = await tracker.session_for_conversation(
                     conversation_id=None,
-                    scope=f"llm:{agent_id}",
+                    scope=f"llm:{agent_id}:{user_id or 'voice'}",
                     agent_id=agent_id,
                     idle_seconds=DEFAULT_IDLE_MINUTES * 60,
                 )
@@ -141,7 +144,10 @@ class AskTool(_OmnigentTool):
 
 class StatusTool(_OmnigentTool):
     name = "get_omnigent_status"
-    description = "Get the status and latest reply of a request started with ask_omnigent."
+    description = (
+        "Get the status and latest reply of a request started with ask_omnigent. "
+        "Does not control the home."
+    )
     parameters = vol.Schema({vol.Required("handle"): str})
 
     async def async_call(
@@ -153,7 +159,7 @@ class StatusTool(_OmnigentTool):
         return {
             "status": state.status,
             "reply": state.text[:LLM_REPLY_LIMIT] if state.done else None,
-            "pending_approval": state.session_id in self._tracker.approvals,
+            "pending_approvals": int(state.session_id in self._tracker.approvals),
         }
 
 

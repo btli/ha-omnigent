@@ -18,4 +18,8 @@ async def test_diagnostics_redacts_credentials(
     assert loaded_entry.data["token"] not in dumped
     assert loaded_entry.data["refresh_token"] not in dumped
     assert result["entry"]["data"]["token"] == "**REDACTED**"
+    assert "user-1" not in dumped
+    assert loaded_entry.data["server_url"] not in dumped
+    assert result["entry"]["unique_id"] == "**REDACTED**"
+    assert result["entry"]["title"] == "**REDACTED**"
     assert result["tracker"]["active_turns"] == []

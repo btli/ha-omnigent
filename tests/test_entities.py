@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import timedelta
 
 from homeassistant.const import STATE_OFF, STATE_ON
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from homeassistant.util import dt as dt_util
+from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
 
-from custom_components.omnigent.const import DOMAIN
+from custom_components.omnigent.const import COORDINATOR_INTERVAL_SECONDS, DOMAIN
 
 from .fake_omnigent import FakeOmnigent, Reply
 
@@ -74,3 +76,20 @@ async def test_connected_follows_the_poll(
     await loaded_entry.runtime_data.coordinator.async_refresh()
     await hass.async_block_till_done()
     assert hass.states.get(connected).state == STATE_OFF
+
+
+async def test_polling_continues_without_the_connected_entity(
+    hass: HomeAssistant, omnigent: FakeOmnigent, loaded_entry: MockConfigEntry
+) -> None:
+    er.async_get(hass).async_remove(_entity(hass, "binary_sensor", loaded_entry, "connected"))
+    await hass.async_block_till_done()
+    ops = omnigent.add_session(project_id="proj-ops", title="Deploys")
+    ops.pending_approvals = 1
+
+    future = dt_util.utcnow() + timedelta(seconds=COORDINATOR_INTERVAL_SECONDS + 1)
+    async_fire_time_changed(hass, future)
+    await asyncio.sleep(0.3)  # the poll goes over a real socket
+    await hass.async_block_till_done()
+
+    assert ops.id in loaded_entry.runtime_data.tracker.approvals
+    assert hass.states.get(_entity(hass, "sensor", loaded_entry, "pending_approvals")).state == "1"
