@@ -4,7 +4,14 @@ from __future__ import annotations
 
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
-from .omnigent_api import AuthExpired, CannotConnect, HostOffline, NotFound, RateLimited
+from .omnigent_api import (
+    AuthExpired,
+    CannotConnect,
+    HostOffline,
+    NotFound,
+    RateLimited,
+    ServerError,
+)
 from .policy import PolicyDenied
 
 
@@ -19,7 +26,7 @@ def spoken_error(err: Exception) -> str:
         return "That agent's computer is offline right now."
     if isinstance(err, NotFound):
         return "That Omnigent session no longer exists."
-    if isinstance(err, CannotConnect):
+    if isinstance(err, CannotConnect | ServerError):
         return "I can't reach Omnigent right now."
     return "Omnigent ran into a problem with that request."
 

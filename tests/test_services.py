@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.omnigent.const import DOMAIN
@@ -54,17 +54,17 @@ async def test_get_status_for_allowed_session(
 
 
 @pytest.mark.parametrize(
-    ("service", "data"),
+    ("service", "data", "message"),
     [
-        ("start_session", {"agent": "Codex"}),
-        ("send_message", {"message": "hi"}),
-        ("get_status", {"handle": "nope"}),
+        ("start_session", {"agent": "Codex"}, "isn't allowed"),
+        ("send_message", {"message": "hi"}, "either session_id or agent"),
+        ("get_status", {"handle": "nope"}, "Unknown request handle"),
     ],
 )
 async def test_validation_errors(
-    hass: HomeAssistant, loaded_entry: MockConfigEntry, service: str, data: dict
+    hass: HomeAssistant, loaded_entry: MockConfigEntry, service: str, data: dict, message: str
 ) -> None:
-    with pytest.raises(ServiceValidationError):
+    with pytest.raises(ServiceValidationError, match=message):
         await _call(hass, service, data)
 
 
@@ -75,3 +75,14 @@ async def test_disallowed_session_is_refused(
     with pytest.raises(ServiceValidationError, match="Secrets"):
         await _call(hass, "send_message", {"session_id": private.id, "message": "hi"})
     assert private.events == []
+
+
+async def test_rejected_sign_in_starts_reauth(
+    hass: HomeAssistant, omnigent: FakeOmnigent, loaded_entry: MockConfigEntry
+) -> None:
+    ops = omnigent.add_session(project_id="proj-ops")
+    omnigent.deny_all = True
+    with pytest.raises(HomeAssistantError, match="sign in again"):
+        await _call(hass, "get_status", {"session_id": ops.id})
+    flows = hass.config_entries.flow.async_progress_by_handler(DOMAIN)
+    assert [flow["context"]["source"] for flow in flows] == ["reauth"]
