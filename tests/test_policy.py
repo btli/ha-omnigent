@@ -44,6 +44,40 @@ def test_agent_launch_denied(agent_id: str) -> None:
         Policy(OPTIONS).agent_launch(agent_id)
 
 
+def _options_with_mode(mode: Any) -> dict[str, Any]:
+    agents = {
+        "agent-mode": {
+            "name": "Mode",
+            "host_id": "host-1",
+            "workspace": None,
+            "permission_mode": mode,
+        }
+    }
+    return {**OPTIONS, "agents": agents}
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["bypassPermissions", "YOLO", "Dangerous", " bypass", "auto", "something-new"],
+)
+def test_agent_launch_denies_unlisted_permission_mode(mode: str) -> None:
+    with pytest.raises(PolicyDenied, match="permission mode"):
+        Policy(_options_with_mode(mode)).agent_launch("agent-mode")
+
+
+@pytest.mark.parametrize("mode", [["plan"], {"mode": "plan"}, 1])
+def test_agent_launch_denies_non_string_permission_mode(mode: Any) -> None:
+    with pytest.raises(PolicyDenied, match="permission mode"):
+        Policy(_options_with_mode(mode)).agent_launch("agent-mode")
+
+
+@pytest.mark.parametrize(("mode", "expected"), [(None, None), ("", None), ("plan", "plan")])
+def test_agent_launch_keeps_listed_or_default_permission_mode(
+    mode: str | None, expected: str | None
+) -> None:
+    assert Policy(_options_with_mode(mode)).agent_launch("agent-mode").permission_mode == expected
+
+
 def test_agent_launch_needs_home_project() -> None:
     with pytest.raises(PolicyDenied, match="options"):
         Policy({**OPTIONS, "home_project_id": None}).agent_launch("agent-claude")

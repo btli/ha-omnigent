@@ -11,10 +11,10 @@ from .const import (
     AGENT_NAME,
     AGENT_PERMISSION_MODE,
     AGENT_WORKSPACE,
-    APPROVAL_SKIPPING_MODES,
     OPT_AGENTS,
     OPT_HOME_PROJECT_ID,
     OPT_PROJECTS,
+    PERMISSION_MODE_CHOICES,
 )
 from .omnigent_api import MANAGED_HOST
 
@@ -59,10 +59,13 @@ class Policy:
         if cfg is None:
             raise PolicyDenied(f"The agent {agent_id} isn't allowed for Home Assistant.")
         name = str(cfg.get(AGENT_NAME) or agent_id)
-        mode = cfg.get(AGENT_PERMISSION_MODE) or None
-        if mode in APPROVAL_SKIPPING_MODES:
+        mode = cfg.get(AGENT_PERMISSION_MODE)
+        if mode in (None, ""):
+            mode = None
+        elif not (isinstance(mode, str) and mode in PERMISSION_MODE_CHOICES):
             raise PolicyDenied(
-                f"{name} uses a permission mode that skips approvals; pick another in the options."
+                f"{name} uses a permission mode that isn't allowed for Home Assistant; "
+                "pick another in the options."
             )
         if self.home_project_id is None:
             raise PolicyDenied(
