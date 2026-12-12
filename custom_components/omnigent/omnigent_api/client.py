@@ -15,6 +15,7 @@ from .models import MANAGED_HOST, Agent, Host, Project, SessionInfo
 from .sse import StreamEvent, iter_sse_events, message_text
 
 _LOGGER = logging.getLogger(__name__)
+_PROJECT_PAGE_SIZE = 100
 _STREAM_TIMEOUT = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=120)
 
 
@@ -133,8 +134,23 @@ class OmnigentClient:
         return [Host.from_json(h) for h in body.get("hosts") or [] if h.get("host_id")]
 
     async def list_projects(self) -> list[Project]:
-        body = await self._request_object("GET", "/v1/projects", params={"limit": "100"})
-        return [Project.from_json(p) for p in body.get("data") or []]
+        """All projects, following ``after`` paging while pages come back full."""
+        projects: list[Project] = []
+        seen: set[str] = set()
+        after: str | None = None
+        while True:
+            params = {"limit": str(_PROJECT_PAGE_SIZE)}
+            if after is not None:
+                params["after"] = after
+            body = await self._request_object("GET", "/v1/projects", params=params)
+            rows = body.get("data") or []
+            page = [Project.from_json(p) for p in rows]
+            new = [p for p in page if p.id not in seen]
+            seen.update(p.id for p in new)
+            projects.extend(new)
+            if len(page) < _PROJECT_PAGE_SIZE or not new:
+                return projects
+            after = page[-1].id
 
     async def create_project(self, name: str) -> Project:
         body = await self._request_object("POST", "/v1/projects", json_body={"name": name})
@@ -235,21 +251,29 @@ class OmnigentClient:
         """Live session events. Ends at ``[DONE]``; raises on transport or HTTP errors."""
         token = await self._tokens.get_token()
         path = f"/v1/sessions/{quote(session_id, safe='')}/stream"
+        refreshed = False
         try:
-            async with self._session.get(
-                f"{self._url}{path}",
-                headers={"Authorization": f"Bearer {token}", "Accept": "text/event-stream"},
-                timeout=_STREAM_TIMEOUT,
-            ) as resp:
-                _LOGGER.debug("GET %s -> %s", path, resp.status)
-                if resp.status == 401:
-                    await self._tokens.force_refresh(token)
-                    raise CannotConnect("Stream token rejected; reconnect with the refreshed token")
-                if resp.status >= 300:
-                    raise_for_status(resp.status, await read_json_object(resp), dict(resp.headers))
-                if on_connected is not None:
-                    on_connected()
-                async for event in iter_sse_events(resp.content.iter_any()):
-                    yield event
+            while True:
+                async with self._session.get(
+                    f"{self._url}{path}",
+                    headers={"Authorization": f"Bearer {token}", "Accept": "text/event-stream"},
+                    timeout=_STREAM_TIMEOUT,
+                ) as resp:
+                    _LOGGER.debug("GET %s -> %s", path, resp.status)
+                    if resp.status == 401:
+                        if refreshed:
+                            raise AuthExpired("Omnigent rejected the refreshed token", status=401)
+                        token = await self._tokens.force_refresh(token)
+                        refreshed = True
+                        continue
+                    if resp.status >= 300:
+                        raise_for_status(
+                            resp.status, await read_json_object(resp), dict(resp.headers)
+                        )
+                    if on_connected is not None:
+                        on_connected()
+                    async for event in iter_sse_events(resp.content.iter_any()):
+                        yield event
+                    return
         except TRANSPORT_ERRORS as err:
             raise CannotConnect(f"GET {path}: {err}") from err

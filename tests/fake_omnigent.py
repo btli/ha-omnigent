@@ -94,6 +94,7 @@ class FakeOmnigent:
             {"id": "proj-ops", "name": "Ops", "created_at": 1},
             {"id": "proj-private", "name": "Private", "created_at": 1},
         ]
+        self.project_page_size = 100
         self.sessions: dict[str, FakeSession] = {}
         self.created_payloads: list[dict[str, Any]] = []
         self.valid_tokens: dict[str, str] = {}
@@ -361,7 +362,12 @@ class FakeOmnigent:
 
     async def _list_projects(self, request: web.Request) -> web.Response:
         self._user(request)
-        return web.json_response({"object": "list", "data": self.projects})
+        after = request.query.get("after")
+        start = 0
+        if after:
+            start = next(i for i, p in enumerate(self.projects) if p["id"] == after) + 1
+        limit = min(int(request.query.get("limit", "100")), self.project_page_size)
+        return web.json_response({"object": "list", "data": self.projects[start : start + limit]})
 
     async def _create_project(self, request: web.Request) -> web.Response:
         self._user(request)

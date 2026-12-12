@@ -152,3 +152,49 @@ async def test_stream_events_yields_parsed_events(
     omnigent.end_streams(session.id)
     await asyncio.wait_for(task, 5)
     assert received == [TextDelta("po"), TurnFinished("completed", None)]
+
+
+async def test_stream_refreshes_and_reconnects_after_401(
+    omnigent: FakeOmnigent, client: OmnigentClient
+) -> None:
+    import asyncio
+
+    from custom_components.omnigent.omnigent_api.sse import TextDelta
+
+    session = omnigent.add_session(project_id="proj-ops")
+    omnigent.expire_token(client._tokens.credentials.token)
+    connected = asyncio.Event()
+    received: list[object] = []
+
+    async def consume() -> None:
+        async for event in client.stream_events(session.id, on_connected=connected.set):
+            received.append(event)
+
+    task = asyncio.create_task(consume())
+    await asyncio.wait_for(connected.wait(), 5)
+    omnigent.emit(session.id, "response.output_text.delta", {"delta": "hi"})
+    omnigent.end_streams(session.id)
+    await asyncio.wait_for(task, 5)
+    assert omnigent.refresh_calls == 1
+    assert received == [TextDelta("hi")]
+
+
+async def test_stream_second_401_raises_auth_expired(
+    omnigent: FakeOmnigent, client: OmnigentClient
+) -> None:
+    session = omnigent.add_session(project_id="proj-ops")
+    omnigent.deny_all = True
+    with pytest.raises(AuthExpired):
+        async for _ in client.stream_events(session.id):
+            pass
+
+
+async def test_ensure_project_finds_project_on_second_page(
+    omnigent: FakeOmnigent, client: OmnigentClient
+) -> None:
+    omnigent.projects[:0] = [
+        {"id": f"proj-fill-{i}", "name": f"Filler {i}", "created_at": 1} for i in range(100)
+    ]
+    count = len(omnigent.projects)
+    assert (await client.ensure_project("Home Assistant")).id == "proj-home"
+    assert len(omnigent.projects) == count
