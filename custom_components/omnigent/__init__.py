@@ -23,6 +23,7 @@ from .const import (
     DOMAIN,
     OPT_TRACK_LIMIT,
 )
+from .coordinator import OmnigentCoordinator
 from .llm_api import OmnigentLLMApi
 from .omnigent_api import (
     AuthExpired,
@@ -39,7 +40,12 @@ from .signin import async_track_signin_expiry, issue_id
 
 _LOGGER = logging.getLogger(__name__)
 
-PLATFORMS: list[Platform] = [Platform.CONVERSATION]
+PLATFORMS: list[Platform] = [
+    Platform.BINARY_SENSOR,
+    Platform.CONVERSATION,
+    Platform.EVENT,
+    Platform.SENSOR,
+]
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
@@ -58,6 +64,7 @@ class OmnigentRuntime:
     tokens: TokenSource
     reload_key: str
     tracker: SessionTracker
+    coordinator: OmnigentCoordinator
 
 
 type OmnigentConfigEntry = ConfigEntry[OmnigentRuntime]
@@ -98,9 +105,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: OmnigentConfigEntry) -> 
     )
     await tracker.async_load()
     entry.async_on_unload(tracker.async_shutdown)
+    coordinator = OmnigentCoordinator(hass, entry, client, tracker)
     entry.runtime_data = OmnigentRuntime(
-        client=client, tokens=tokens, reload_key=_reload_key(entry), tracker=tracker
+        client=client,
+        tokens=tokens,
+        reload_key=_reload_key(entry),
+        tracker=tracker,
+        coordinator=coordinator,
     )
+    await coordinator.async_config_entry_first_refresh()
     entry.async_on_unload(
         llm.async_register_api(
             hass,
