@@ -10,16 +10,19 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from .const import CONF_SERVER_URL
+from .const import CONF_REFRESH_TOKEN, CONF_SERVER_URL, DOMAIN
 from .omnigent_api import (
     AuthExpired,
     Credentials,
     OmnigentApiError,
     OmnigentClient,
     TokenSource,
+    revoke,
 )
+from .signin import async_track_signin_expiry, issue_id
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -66,6 +69,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: OmnigentConfigEntry) -> 
     entry.runtime_data = OmnigentRuntime(
         client=client, tokens=tokens, reload_key=_reload_key(entry)
     )
+    entry.async_on_unload(async_track_signin_expiry(hass, entry))
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_entry_updated))
     return True
@@ -80,3 +84,15 @@ async def _async_entry_updated(hass: HomeAssistant, entry: OmnigentConfigEntry) 
 async def async_unload_entry(hass: HomeAssistant, entry: OmnigentConfigEntry) -> bool:
     """Unload a config entry."""
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: OmnigentConfigEntry) -> None:
+    """Revoke the sign-in grant and clear the expiry warning when the entry is deleted."""
+    ir.async_delete_issue(hass, DOMAIN, issue_id(entry))
+    refresh = entry.data.get(CONF_REFRESH_TOKEN)
+    if not isinstance(refresh, str) or not refresh:
+        return
+    try:
+        await revoke(async_get_clientsession(hass), entry.data[CONF_SERVER_URL], refresh)
+    except OmnigentApiError:
+        _LOGGER.debug("Could not revoke the Omnigent sign-in; it will expire on its own")
