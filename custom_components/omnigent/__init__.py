@@ -13,7 +13,13 @@ from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from .const import CONF_REFRESH_TOKEN, CONF_SERVER_URL, DOMAIN
+from .const import (
+    CONF_REFRESH_TOKEN,
+    CONF_SERVER_URL,
+    DEFAULT_TRACK_LIMIT,
+    DOMAIN,
+    OPT_TRACK_LIMIT,
+)
 from .omnigent_api import (
     AuthExpired,
     Credentials,
@@ -22,6 +28,8 @@ from .omnigent_api import (
     TokenSource,
     revoke,
 )
+from .policy import Policy
+from .session_tracker import SessionTracker
 from .signin import async_track_signin_expiry, issue_id
 
 _LOGGER = logging.getLogger(__name__)
@@ -36,6 +44,7 @@ class OmnigentRuntime:
     client: OmnigentClient
     tokens: TokenSource
     reload_key: str
+    tracker: SessionTracker
 
 
 type OmnigentConfigEntry = ConfigEntry[OmnigentRuntime]
@@ -66,8 +75,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: OmnigentConfigEntry) -> 
     except OmnigentApiError as err:
         raise ConfigEntryNotReady(f"Can't reach Omnigent: {err}") from err
 
+    tracker = SessionTracker(
+        hass,
+        entry.entry_id,
+        client,
+        Policy(entry.options),
+        track_limit_seconds=60 * float(entry.options.get(OPT_TRACK_LIMIT, DEFAULT_TRACK_LIMIT)),
+        on_auth_failed=lambda: entry.async_start_reauth(hass),
+    )
+    await tracker.async_load()
+    entry.async_on_unload(tracker.async_shutdown)
     entry.runtime_data = OmnigentRuntime(
-        client=client, tokens=tokens, reload_key=_reload_key(entry)
+        client=client, tokens=tokens, reload_key=_reload_key(entry), tracker=tracker
     )
     entry.async_on_unload(async_track_signin_expiry(hass, entry))
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
