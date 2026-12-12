@@ -1,1 +1,82 @@
 """The Omnigent integration."""
+
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import dataclass
+
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import Platform
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+
+from .const import CONF_SERVER_URL
+from .omnigent_api import (
+    AuthExpired,
+    Credentials,
+    OmnigentApiError,
+    OmnigentClient,
+    TokenSource,
+)
+
+_LOGGER = logging.getLogger(__name__)
+
+PLATFORMS: list[Platform] = []
+
+
+@dataclass
+class OmnigentRuntime:
+    """Objects shared by the integration's platforms."""
+
+    client: OmnigentClient
+    tokens: TokenSource
+    reload_key: str
+
+
+type OmnigentConfigEntry = ConfigEntry[OmnigentRuntime]
+
+
+def _reload_key(entry: ConfigEntry) -> str:
+    """Options and subentries. A change to either needs a reload; a token refresh does not."""
+    subentries = {sid: dict(sub.data) for sid, sub in entry.subentries.items()}
+    return json.dumps([dict(entry.options), subentries], sort_keys=True, default=str)
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: OmnigentConfigEntry) -> bool:
+    """Set up Omnigent from a config entry."""
+    session = async_get_clientsession(hass)
+    server_url: str = entry.data[CONF_SERVER_URL]
+
+    def _store_credentials(credentials: Credentials) -> None:
+        hass.config_entries.async_update_entry(entry, data={**entry.data, **credentials.as_dict()})
+
+    tokens = TokenSource(
+        session, server_url, Credentials.from_dict(entry.data), on_update=_store_credentials
+    )
+    client = OmnigentClient(session, server_url, tokens)
+    try:
+        await client.get_me()
+    except AuthExpired as err:
+        raise ConfigEntryAuthFailed("Omnigent sign-in has ended") from err
+    except OmnigentApiError as err:
+        raise ConfigEntryNotReady(f"Can't reach Omnigent: {err}") from err
+
+    entry.runtime_data = OmnigentRuntime(
+        client=client, tokens=tokens, reload_key=_reload_key(entry)
+    )
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    entry.async_on_unload(entry.add_update_listener(_async_entry_updated))
+    return True
+
+
+async def _async_entry_updated(hass: HomeAssistant, entry: OmnigentConfigEntry) -> None:
+    """Reload when options or subentries change."""
+    if _reload_key(entry) != entry.runtime_data.reload_key:
+        await hass.config_entries.async_reload(entry.entry_id)
+
+
+async def async_unload_entry(hass: HomeAssistant, entry: OmnigentConfigEntry) -> bool:
+    """Unload a config entry."""
+    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)

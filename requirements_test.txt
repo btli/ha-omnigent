@@ -1,3 +1,5 @@
 pytest-homeassistant-custom-component==0.13.357
 ruff>=0.6
 mypy>=1.11
+hassil==3.11.0
+home-assistant-intents==2026.7.30
