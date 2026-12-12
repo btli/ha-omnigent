@@ -37,7 +37,7 @@ from .signin import async_track_signin_expiry, issue_id
 
 _LOGGER = logging.getLogger(__name__)
 
-PLATFORMS: list[Platform] = []
+PLATFORMS: list[Platform] = [Platform.CONVERSATION]
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 

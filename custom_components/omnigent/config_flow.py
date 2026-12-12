@@ -16,12 +16,20 @@ from homeassistant.config_entries import (
     ConfigEntry,
     ConfigFlow,
     ConfigFlowResult,
+    ConfigSubentryFlow,
     OptionsFlow,
 )
 from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from .const import CONF_SERVER_URL, DEFAULT_OPTIONS, DOMAIN, LOGIN_POLL_INTERVAL
+from .const import (
+    CONF_SERVER_URL,
+    DEFAULT_OPTIONS,
+    DOMAIN,
+    LOGIN_POLL_INTERVAL,
+    SUBENTRY_CONVERSATION,
+)
+from .conversation import ConversationSubentryFlow
 from .omnigent_api import (
     AuthMode,
     CannotConnect,
@@ -49,6 +57,14 @@ class OmnigentConfigFlow(ConfigFlow, domain=DOMAIN):
     def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlow:
         """Return the options flow."""
         return OmnigentOptionsFlow()
+
+    @classmethod
+    @callback
+    def async_get_supported_subentry_types(
+        cls, config_entry: ConfigEntry
+    ) -> dict[str, type[ConfigSubentryFlow]]:
+        """Conversation agents are subentries."""
+        return {SUBENTRY_CONVERSATION: ConversationSubentryFlow}
 
     def __init__(self) -> None:
         self._server_url: str | None = None
