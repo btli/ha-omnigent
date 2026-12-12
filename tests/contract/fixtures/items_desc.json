@@ -1,0 +1,8 @@
+{
+  "object": "list",
+  "data": [
+    {"id": "item-2", "type": "message", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "pong"}]},
+    {"id": "item-1", "type": "message", "role": "user", "status": "completed", "content": [{"type": "input_text", "text": "Reply with exactly: pong"}]}
+  ],
+  "has_more": false
+}

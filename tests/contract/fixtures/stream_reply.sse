@@ -1,0 +1,20 @@
+event: session.status
+data: {"type": "session.status", "conversation_id": "sess-1", "status": "running", "sequence_number": null}
+
+event: response.created
+data: {"type": "response.created", "response": {"id": "resp-1", "object": "response", "status": "in_progress", "model": "agent", "created_at": 1, "output": []}}
+
+event: response.output_text.delta
+data: {"type": "response.output_text.delta", "delta": "po", "sequence_number": 3}
+
+event: response.output_text.delta
+data: {"type": "response.output_text.delta", "delta": "ng", "sequence_number": 4}
+
+event: response.completed
+data: {"type": "response.completed", "response": {"id": "resp-1", "object": "response", "status": "completed", "model": "agent", "created_at": 1, "output": [{"id": "item-2", "type": "message", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "pong"}]}]}}
+
+event: session.status
+data: {"type": "session.status", "conversation_id": "sess-1", "status": "idle", "sequence_number": null}
+
+data: [DONE]
+
