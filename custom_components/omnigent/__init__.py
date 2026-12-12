@@ -12,6 +12,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers import llm
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.typing import ConfigType
 
@@ -22,6 +23,7 @@ from .const import (
     DOMAIN,
     OPT_TRACK_LIMIT,
 )
+from .llm_api import OmnigentLLMApi
 from .omnigent_api import (
     AuthExpired,
     Credentials,
@@ -98,6 +100,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: OmnigentConfigEntry) -> 
     entry.async_on_unload(tracker.async_shutdown)
     entry.runtime_data = OmnigentRuntime(
         client=client, tokens=tokens, reload_key=_reload_key(entry), tracker=tracker
+    )
+    entry.async_on_unload(
+        llm.async_register_api(
+            hass,
+            OmnigentLLMApi(
+                hass=hass, id=f"{DOMAIN}-{entry.entry_id}", name="Omnigent", entry=entry
+            ),
+        )
     )
     entry.async_on_unload(async_track_signin_expiry(hass, entry))
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
