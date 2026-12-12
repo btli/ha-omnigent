@@ -43,7 +43,7 @@ async def read_json_object(resp: aiohttp.ClientResponse) -> dict[str, Any]:
     """Decode a JSON object body; anything else becomes an empty dict."""
     try:
         body = await resp.json(content_type=None)
-    except (aiohttp.ContentTypeError, ValueError):
+    except aiohttp.ContentTypeError, ValueError:
         return {}
     return body if isinstance(body, dict) else {}
 

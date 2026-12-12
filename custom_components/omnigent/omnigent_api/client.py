@@ -84,7 +84,7 @@ class OmnigentClient:
                 _LOGGER.debug("%s %s -> %s", method, path, resp.status)
                 try:
                     body = await resp.json(content_type=None)
-                except (aiohttp.ContentTypeError, ValueError):
+                except aiohttp.ContentTypeError, ValueError:
                     body = None
                 return resp.status, body, dict(resp.headers)
         except TRANSPORT_ERRORS as err:

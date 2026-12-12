@@ -499,7 +499,7 @@ class FakeOmnigent:
                     break
                 event_type, data = item
                 await response.write(f"event: {event_type}\ndata: {json.dumps(data)}\n\n".encode())
-        except (ConnectionResetError, asyncio.CancelledError):
+        except ConnectionResetError, asyncio.CancelledError:
             pass
         finally:
             self._streams[session.id].remove(queue)

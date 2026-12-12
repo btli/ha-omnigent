@@ -148,7 +148,7 @@ class OmnigentConversationEntity(conversation.ConversationEntity):
                     origin="voice",
                     satellite_id=user_input.satellite_id,
                 )
-            except (NotFound, HostOffline):
+            except NotFound, HostOffline:
                 tracker.forget_session(session_id)
                 if attempt == 2:
                     raise
