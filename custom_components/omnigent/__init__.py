@@ -10,8 +10,10 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.typing import ConfigType
 
 from .const import (
     CONF_REFRESH_TOKEN,
@@ -29,12 +31,21 @@ from .omnigent_api import (
     revoke,
 )
 from .policy import Policy
+from .services import async_setup_services
 from .session_tracker import SessionTracker
 from .signin import async_track_signin_expiry, issue_id
 
 _LOGGER = logging.getLogger(__name__)
 
 PLATFORMS: list[Platform] = []
+
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """Register actions once, for all entries."""
+    async_setup_services(hass)
+    return True
 
 
 @dataclass

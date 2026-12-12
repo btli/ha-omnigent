@@ -1,0 +1,54 @@
+start_session:
+  fields:
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: omnigent
+    agent:
+      required: true
+      example: Claude
+      selector:
+        text:
+    message:
+      selector:
+        text:
+          multiline: true
+
+send_message:
+  fields:
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: omnigent
+    session_id:
+      selector:
+        text:
+    agent:
+      example: Claude
+      selector:
+        text:
+    message:
+      required: true
+      selector:
+        text:
+          multiline: true
+    wait:
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 300
+          unit_of_measurement: s
+
+get_status:
+  fields:
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: omnigent
+    handle:
+      selector:
+        text:
+    session_id:
+      selector:
+        text:
