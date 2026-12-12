@@ -52,7 +52,8 @@ response_variable: result
 
 Actions: `omnigent.start_session`, `omnigent.send_message` and `omnigent.get_status`.
 Events: `omnigent_turn_finished`, `omnigent_turn_failed` and `omnigent_approval_needed`,
-also available as the **Activity** event entity.
+also available as the **Activity** event entity. Entity ids are derived from the integration entry's name, for example
+`sensor.omnigent_<host>_active_requests`.
 
 ## Entities
 
