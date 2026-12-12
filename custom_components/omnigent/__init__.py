@@ -16,6 +16,7 @@ from homeassistant.helpers import llm
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.typing import ConfigType
 
+from .announcer import Announcer
 from .const import (
     CONF_REFRESH_TOKEN,
     CONF_SERVER_URL,
@@ -104,6 +105,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: OmnigentConfigEntry) -> 
         on_auth_failed=lambda: entry.async_start_reauth(hass),
     )
     await tracker.async_load()
+    entry.async_on_unload(Announcer(hass, entry, tracker).async_start())
     entry.async_on_unload(tracker.async_shutdown)
     coordinator = OmnigentCoordinator(hass, entry, client, tracker)
     entry.runtime_data = OmnigentRuntime(

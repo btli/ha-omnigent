@@ -1,7 +1,7 @@
 {
   "domain": "omnigent",
   "name": "Omnigent",
-  "after_dependencies": ["assist_satellite", "notify"],
+  "after_dependencies": ["assist_satellite", "diagnostics", "notify"],
   "codeowners": ["@btli"],
   "config_flow": true,
   "dependencies": ["conversation"],
