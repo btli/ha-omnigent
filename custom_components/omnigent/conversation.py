@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -36,7 +37,7 @@ from .const import (
     SUBENTRY_CONVERSATION,
 )
 from .error_map import spoken_error
-from .omnigent_api import AuthExpired, HostOffline, NotFound, OmnigentApiError
+from .omnigent_api import AuthExpired, OmnigentApiError
 from .policy import PolicyDenied
 from .session_tracker import SessionTracker, TurnHandle
 from .text import failure_reply, holding_reply
@@ -104,6 +105,7 @@ class OmnigentConversationEntity(conversation.ConversationEntity):
     async def _async_handle_message(
         self, user_input: conversation.ConversationInput, chat_log: conversation.ChatLog
     ) -> conversation.ConversationResult:
+        deadline = time.monotonic() + float(self._entry.options.get(OPT_VOICE_WAIT, DEFAULT_VOICE_WAIT))
         allowed = self._subentry.data.get(SUB_ALLOWED_USERS) or []
         user_id = user_input.context.user_id
         if allowed and user_id is not None and user_id not in allowed:
@@ -112,12 +114,13 @@ class OmnigentConversationEntity(conversation.ConversationEntity):
             )
         tracker = self._entry.runtime_data.tracker
         try:
-            handle = await self._start_turn(tracker, user_input, chat_log)
+            principal = await tracker.policy.async_check_caller(self.hass, user_input.context, surface="conversation", satellite_id=user_input.satellite_id)
+            handle = await self._start_turn(tracker, user_input, chat_log, principal)
         except (PolicyDenied, OmnigentApiError) as err:
             if isinstance(err, AuthExpired):
                 self._entry.async_start_reauth(self.hass)
             return self._reply(user_input, chat_log, spoken_error(err))
-        wait = float(self._entry.options.get(OPT_VOICE_WAIT, DEFAULT_VOICE_WAIT))
+        wait = max(0, deadline - time.monotonic())
         async for _content in chat_log.async_add_delta_content_stream(
             self.entity_id, _deltas(handle, wait)
         ):
@@ -129,30 +132,16 @@ class OmnigentConversationEntity(conversation.ConversationEntity):
         tracker: SessionTracker,
         user_input: conversation.ConversationInput,
         chat_log: conversation.ChatLog,
+        principal: str,
     ) -> TurnHandle:
         data = self._subentry.data
         agent_id = str(data[SUB_AGENT_ID])
         tracker.policy.agent_launch(agent_id)  # refuse even when a session already exists
         idle_seconds = 60 * float(data.get(SUB_IDLE_MINUTES, DEFAULT_IDLE_MINUTES))
-        for attempt in (1, 2):
-            session_id = await tracker.session_for_conversation(
-                conversation_id=chat_log.conversation_id,
-                scope=f"{self._subentry.subentry_id}:{user_input.context.user_id or 'voice'}",
-                agent_id=agent_id,
-                idle_seconds=idle_seconds,
-            )
-            try:
-                return await tracker.start_turn(
-                    session_id,
-                    user_input.text,
-                    origin="voice",
-                    satellite_id=user_input.satellite_id,
-                )
-            except NotFound, HostOffline:
-                tracker.forget_session(session_id)
-                if attempt == 2:
-                    raise
-        raise AssertionError("unreachable")
+        return tracker.begin_turn(user_input.text, origin="voice", principal=principal,
+            agent_id=agent_id, conversation_id=chat_log.conversation_id,
+            scope=f"{self._subentry.subentry_id}:{principal}", idle_seconds=idle_seconds,
+            satellite_id=user_input.satellite_id, subentry_id=self._subentry.subentry_id)
 
     def _reply(
         self,

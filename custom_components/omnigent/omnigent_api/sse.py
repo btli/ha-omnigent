@@ -22,6 +22,8 @@ _TERMINAL = {
 @dataclass(frozen=True, slots=True)
 class TextDelta:
     text: str
+    message_id: str | None = None
+    index: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,6 +31,25 @@ class TurnFinished:
     status: str
     text: str | None
     error: str | None = None
+    response_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ResponseStarted:
+    response_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class InputConsumed:
+    item_id: str
+    pending_id: str | None
+    role: str | None
+    origin: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovalResolved:
+    elicitation_id: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,7 +63,7 @@ class ApprovalRequested:
     message: str
 
 
-StreamEvent = TextDelta | TurnFinished | StatusChanged | ApprovalRequested
+StreamEvent = TextDelta | TurnFinished | StatusChanged | ApprovalRequested | ApprovalResolved | ResponseStarted | InputConsumed
 
 
 def message_text(item: Mapping[str, Any]) -> str:
@@ -87,7 +108,19 @@ def parse_event(event_type: str, data: Mapping[str, Any]) -> StreamEvent | None:
     event_type = _normalize_event_type(event_type)
     if event_type == "response.output_text.delta":
         delta = data.get("delta")
-        return TextDelta(delta) if isinstance(delta, str) and delta else None
+        return TextDelta(delta, data.get("message_id"), data.get("index")) if isinstance(delta, str) and delta else None
+    if event_type in ("response.created", "response.in_progress"):
+        response = data.get("response")
+        if isinstance(response, dict) and isinstance(response.get("id"), str):
+            return ResponseStarted(response["id"])
+    if event_type == "session.input.consumed":
+        payload = data.get("data")
+        if isinstance(payload, dict) and isinstance(payload.get("item_id"), str):
+            item = payload.get("data")
+            item = item if isinstance(item, dict) else {}
+            return InputConsumed(payload["item_id"], payload.get("cleared_pending_id"), item.get("role"), payload.get("origin") or item.get("origin"))
+    if event_type == "response.elicitation_resolved":
+        return ApprovalResolved(str(data.get("elicitation_id") or ""))
     if event_type in _TERMINAL:
         response = data.get("response")
         response = response if isinstance(response, dict) else {}
@@ -97,6 +130,7 @@ def parse_event(event_type: str, data: Mapping[str, Any]) -> StreamEvent | None:
             status=_TERMINAL[event_type],
             text=response_text(response),
             error=message if isinstance(message, str) else None,
+            response_id=response.get("id") if isinstance(response.get("id"), str) else None,
         )
     if event_type == "session.status":
         status = data.get("status")

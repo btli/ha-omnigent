@@ -58,7 +58,8 @@ def entry_options() -> dict[str, Any]:
             "name": "Claude",
             "host_id": "host-1",
             "workspace": "/work",
-            "permission_mode": None,
+            "permission_mode": "default",
+            "harness": "claude-native",
         }
     }
     options[OPT_PROJECTS] = ["proj-ops"]

@@ -8,8 +8,8 @@ from typing import TYPE_CHECKING
 
 import voluptuous as vol
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import chat_session, llm
 from homeassistant.helpers import entity_registry as er
-from homeassistant.helpers import llm
 from homeassistant.util.json import JsonObjectType
 
 from .const import DEFAULT_IDLE_MINUTES, LLM_REPLY_LIMIT
@@ -47,6 +47,9 @@ class _OmnigentTool(llm.Tool):
     def _tracker(self) -> SessionTracker:
         return self._entry.runtime_data.tracker
 
+    async def _caller(self, hass: HomeAssistant, context: llm.LLMContext) -> str:
+        return await self._tracker.policy.async_check_caller(hass, context.context, surface="tool", satellite_id=satellite_for_device(hass, context.device_id))
+
     async def _guard(
         self, hass: HomeAssistant, work: Callable[[], Awaitable[JsonObjectType]]
     ) -> JsonObjectType:
@@ -70,13 +73,14 @@ class ListTargetsTool(_OmnigentTool):
     ) -> JsonObjectType:
         async def work() -> JsonObjectType:
             tracker = self._tracker
+            await self._caller(hass, llm_context)
             client = self._entry.runtime_data.client
             sessions = []
             for project_id in sorted(tracker.policy.reachable_project_ids()):
                 for info in await client.list_sessions(project_id, limit=10):
-                    if project_id == tracker.policy.home_project_id and not tracker.is_created_here(
-                        info.id
-                    ):
+                    try:
+                        tracker.check_session(info)
+                    except PolicyDenied:
                         continue
                     sessions.append({"id": info.id, "title": info.title, "status": info.status})
             agents = [{"id": a, "name": n} for a, n in tracker.policy.allowed_agents.items()]
@@ -108,23 +112,14 @@ class AskTool(_OmnigentTool):
 
         async def work() -> JsonObjectType:
             tracker = self._tracker
-            user_id = llm_context.context.user_id if llm_context.context else None
+            principal = await self._caller(hass, llm_context)
             agent_id = tracker.policy.find_agent(args["target"])
-            if agent_id is not None:
-                session_id = await tracker.session_for_conversation(
-                    conversation_id=None,
-                    scope=f"llm:{agent_id}:{user_id or 'voice'}",
-                    agent_id=agent_id,
-                    idle_seconds=DEFAULT_IDLE_MINUTES * 60,
-                )
-            else:
-                session_id = str(args["target"])
-            handle = await tracker.start_turn(
-                session_id,
-                args["request"],
-                origin="tool",
-                satellite_id=satellite_for_device(hass, llm_context.device_id),
-            )
+            session = chat_session.current_session.get()
+            handle = tracker.begin_turn(args["request"], origin="tool", principal=principal,
+                agent_id=agent_id, session_id=None if agent_id else str(args["target"]),
+                conversation_id=session.conversation_id if session else None,
+                scope=f"llm:{agent_id}:{principal}", idle_seconds=DEFAULT_IDLE_MINUTES * 60,
+                satellite_id=satellite_for_device(hass, llm_context.device_id))
             state = handle.state
             if await handle.wait(args.get("wait_seconds", MAX_TOOL_WAIT)):
                 return {
@@ -134,7 +129,7 @@ class AskTool(_OmnigentTool):
                     "handle": state.handle,
                 }
             return {
-                "status": "running",
+                "status": state.status,
                 "handle": state.handle,
                 "message": holding_reply(state.agent_name),
             }
@@ -153,14 +148,14 @@ class StatusTool(_OmnigentTool):
     async def async_call(
         self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext
     ) -> JsonObjectType:
-        state = self._tracker.get_turn(tool_input.tool_args["handle"])
-        if state is None:
-            return {"error": "Unknown handle; it may have expired."}
-        return {
-            "status": state.status,
-            "reply": state.text[:LLM_REPLY_LIMIT] if state.done else None,
-            "pending_approvals": int(state.session_id in self._tracker.approvals),
-        }
+        async def work() -> JsonObjectType:
+            principal = await self._caller(hass, llm_context)
+            state = await self._tracker.read_turn(tool_input.tool_args["handle"], principal)
+            if state is None:
+                return {"error": "Unknown handle; it may have expired."}
+            return {"status": state.status, "reply": state.text[:LLM_REPLY_LIMIT] if state.done else None,
+                    "pending_approvals": int(state.session_id in self._tracker.approvals)}
+        return await self._guard(hass, work)
 
 
 @dataclass(slots=True, kw_only=True)

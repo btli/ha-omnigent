@@ -34,6 +34,7 @@ from .omnigent_api import (
     OmnigentApiError,
     OmnigentClient,
     TokenSource,
+    normalize_server_url,
     revoke,
 )
 from .policy import Policy
@@ -82,7 +83,7 @@ def _reload_key(entry: ConfigEntry) -> str:
 async def async_setup_entry(hass: HomeAssistant, entry: OmnigentConfigEntry) -> bool:
     """Set up Omnigent from a config entry."""
     session = async_get_clientsession(hass)
-    server_url: str = entry.data[CONF_SERVER_URL]
+    server_url = normalize_server_url(entry.data[CONF_SERVER_URL])
 
     def _store_credentials(credentials: Credentials) -> None:
         hass.config_entries.async_update_entry(entry, data={**entry.data, **credentials.as_dict()})
@@ -92,7 +93,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: OmnigentConfigEntry) -> 
     )
     client = OmnigentClient(session, server_url, tokens)
     try:
+        if not tokens.credentials.refresh_token:
+            raise AuthExpired("A refresh-capable sign-in is required")
+        if not tokens.credentials.grant_bound:
+            await tokens.force_refresh(tokens.credentials.token)
         await client.get_me()
+        await client.list_agents()
     except AuthExpired as err:
         raise ConfigEntryAuthFailed("Omnigent sign-in has ended") from err
     except OmnigentApiError as err:
@@ -155,4 +161,4 @@ async def async_remove_entry(hass: HomeAssistant, entry: OmnigentConfigEntry) ->
     try:
         await revoke(async_get_clientsession(hass), entry.data[CONF_SERVER_URL], refresh)
     except OmnigentApiError:
-        _LOGGER.debug("Could not revoke the Omnigent sign-in; it will expire on its own")
+        _LOGGER.warning("Could not revoke Omnigent sign-in; revoke it in Omnigent or wait for expiry")

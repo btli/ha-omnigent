@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import ipaddress
 import secrets
 import time
 from collections.abc import Callable
@@ -26,8 +27,14 @@ def normalize_server_url(url: str) -> str:
     """Strip whitespace and trailing slashes; require an http(s) URL with a host."""
     cleaned = url.strip().rstrip("/")
     parts = urlsplit(cleaned)
-    if parts.scheme not in ("http", "https") or not parts.netloc:
-        raise UnsupportedServer("Enter a full http:// or https:// address")
+    if parts.scheme not in ("http", "https") or not parts.hostname or parts.username or parts.password or parts.query or parts.fragment:
+        raise UnsupportedServer("Enter an HTTPS server address without credentials, query or fragment")
+    try:
+        loopback = parts.hostname == "localhost" or ipaddress.ip_address(parts.hostname).is_loopback
+    except ValueError:
+        loopback = False
+    if parts.scheme == "http" and not loopback:
+        raise UnsupportedServer("HTTPS is required except for loopback servers")
     return cleaned
 
 
@@ -81,7 +88,11 @@ async def probe_auth_mode(session: aiohttp.ClientSession, server_url: str) -> Au
         return AuthMode.HEADER
     if status != 401:
         raise UnsupportedServer(f"Unexpected /v1/me status {status}", status=status)
-    return AuthMode.ACCOUNTS if body.get("login_url") == "/login" else AuthMode.OIDC
+    if body.get("login_url") == "/auth/login":
+        return AuthMode.OIDC
+    if body.get("login_url") == "/login":
+        return AuthMode.ACCOUNTS
+    raise UnsupportedServer("Unknown authentication mode")
 
 
 async def start_login(session: aiohttp.ClientSession, server_url: str) -> LoginTicket:
@@ -91,6 +102,7 @@ async def start_login(session: aiohttp.ClientSession, server_url: str) -> LoginT
         async with session.post(
             f"{server_url}/auth/cli-login",
             json={"code_challenge": challenge, "code_challenge_method": "S256"},
+            allow_redirects=False,
             timeout=REQUEST_TIMEOUT,
         ) as resp:
             status = resp.status
@@ -126,6 +138,7 @@ async def poll_login(
             f"{server_url}/auth/cli-poll",
             params={"ticket": ticket.ticket},
             headers={"X-Omnigent-Code-Verifier": ticket.code_verifier},
+            allow_redirects=False,
             timeout=REQUEST_TIMEOUT,
         ) as resp:
             status = resp.status
@@ -196,6 +209,7 @@ class TokenSource:
                 async with self._session.post(
                     f"{self._url}/oauth/token",
                     data={"grant_type": "refresh_token", "refresh_token": refresh},
+                    allow_redirects=False,
                     timeout=REQUEST_TIMEOUT,
                 ) as resp:
                     status = resp.status
@@ -211,6 +225,7 @@ class TokenSource:
             self._creds = replace(
                 self._creds,
                 token=access,
+                grant_bound=True,
                 expires_at=self._now() + (_optional_float(body.get("expires_in")) or 3600.0),
                 refresh_token=new_refresh if isinstance(new_refresh, str) else refresh,
                 refresh_expires_at=_optional_float(body.get("refresh_expires_at"))
@@ -227,8 +242,10 @@ async def revoke(session: aiohttp.ClientSession, server_url: str, refresh_token:
         async with session.post(
             f"{server_url}/oauth/revoke",
             data={"refresh_token": refresh_token},
+            allow_redirects=False,
             timeout=REQUEST_TIMEOUT,
-        ):
-            pass
+        ) as resp:
+            if resp.status != 200:
+                raise ServerError(f"Revocation failed (HTTP {resp.status})", status=resp.status)
     except TRANSPORT_ERRORS as err:
         raise CannotConnect(str(err)) from err

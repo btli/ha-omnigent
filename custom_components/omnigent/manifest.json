@@ -4,7 +4,7 @@
   "after_dependencies": ["assist_satellite", "diagnostics", "notify"],
   "codeowners": ["@btli"],
   "config_flow": true,
-  "dependencies": ["conversation"],
+  "dependencies": ["conversation", "persistent_notification"],
   "documentation": "https://github.com/btli/ha-omnigent",
   "integration_type": "service",
   "iot_class": "cloud_push",

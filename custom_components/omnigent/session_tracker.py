@@ -1,4 +1,4 @@
-"""Follow the Omnigent turns Home Assistant starts. The only opener of session streams."""
+"""Track one attributable request per session and persist results before publishing them."""
 
 from __future__ import annotations
 
@@ -8,8 +8,8 @@ import logging
 import random
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable
-from dataclasses import asdict, dataclass, field, fields
+from collections.abc import AsyncIterator, Callable, Coroutine
+from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -31,37 +31,48 @@ from .const import (
 )
 from .omnigent_api import (
     ApprovalRequested,
+    ApprovalResolved,
     AuthExpired,
+    CannotConnect,
     HostOffline,
+    InputConsumed,
     NotFound,
     OmnigentApiError,
     OmnigentClient,
+    ResponseStarted,
+    ServerError,
     SessionInfo,
     StatusChanged,
     StreamEvent,
-    TextDelta,
     TurnFinished,
 )
-from .policy import Policy
+from .policy import Policy, PolicyDenied
 from .text import summarize_for_speech
 
 _LOGGER = logging.getLogger(__name__)
-
 RUNNING = "running"
-DONE_STATUSES = frozenset({"completed", "failed", "cancelled", "incomplete", "untracked"})
-_KEEP_FINISHED = 50
-_KEEP_CREATED = 500
+DONE_STATUSES = frozenset({"completed", "failed", "cancelled", "incomplete", "untracked", "unknown", "busy", "denied"})
+_KEEP_FINISHED = 100
 _KEEP_CONVERSATIONS = 200
+_RESULT_MAX_CHARS = 16000
+
+
+class SessionBusy(PolicyDenied):
+    """No new input was sent; existing work must finish first."""
+
+    def __init__(self, handle: str | None = None) -> None:
+        super().__init__("That Omnigent session is still busy. Wait for it to finish.")
+        self.handle = handle
 
 
 @dataclass
 class TurnState:
-    """One message Home Assistant sent and the reply it is waiting for."""
+    """The durable request receipt, outcome and delivery outbox."""
 
     handle: str
     session_id: str
     agent_name: str
-    origin: str  # "voice", "action" or "tool"
+    origin: str
     started_at: float
     item_id: str | None = None
     satellite_id: str | None = None
@@ -70,8 +81,17 @@ class TurnState:
     error: str | None = None
     finished_at: float | None = None
     background: bool = False
-    skip_finishes: int = 0
-    sent: bool = False  # the server accepted the message; item_id may still be None
+    sent: bool = False
+    posting: bool = False
+    pending_id: str | None = None
+    response_id: str | None = None
+    input_consumed: bool = False
+    principal: str = ""
+    subentry_id: str | None = None
+    restored: bool = False
+    delivery_pending: bool = False
+    event_pending: bool = False
+    speech_attempted: bool = False
 
     @property
     def done(self) -> bool:
@@ -82,38 +102,29 @@ class TurnState:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> TurnState:
-        names = {f.name for f in fields(cls)}
+        names = {field.name for field in fields(cls)}
         state = cls(**{key: value for key, value in data.items() if key in names})
         if "sent" not in data and state.item_id is not None:
-            state.sent = True  # saved before turns recorded the flag
+            state.sent = True
         return state
 
 
 class TurnHandle:
-    """What callers hold while a turn runs: wait for it, or stream its text."""
+    """Wait for a durable final result without cancelling the underlying submission."""
 
     def __init__(self, state: TurnState) -> None:
         self.state = state
         self._done = asyncio.Event()
-        self._deltas: asyncio.Queue[str | None] = asyncio.Queue()
-        self._streamed = False
+        self.pending_events: list[StreamEvent] = []
 
     @property
     def handle(self) -> str:
         return self.state.handle
 
-    def _push(self, text: str) -> None:
-        self._streamed = True
-        self._deltas.put_nowait(text)
-
     def _finish(self) -> None:
-        if not self._streamed and self.state.text:
-            self._deltas.put_nowait(self.state.text)
-        self._deltas.put_nowait(None)
         self._done.set()
 
     async def wait(self, timeout: float) -> bool:  # noqa: ASYNC109
-        """True if the turn finished within ``timeout``; otherwise it continues in the background."""
         if self._done.is_set():
             return True
         try:
@@ -122,148 +133,136 @@ class TurnHandle:
         except TimeoutError:
             self.state.background = True
             return False
+        except asyncio.CancelledError:
+            self.state.background = True
+            raise
         return True
 
     async def iter_text(self, timeout: float) -> AsyncIterator[str]:  # noqa: ASYNC109
-        """Yield reply text as it arrives; stop at the end or after ``timeout`` seconds."""
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout
-        while True:
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                self.state.background = not self.state.done
-                return
-            try:
-                async with asyncio.timeout(remaining):
-                    piece = await self._deltas.get()
-            except TimeoutError:
-                self.state.background = not self.state.done
-                return
-            if piece is None:
-                return
-            yield piece
+        # Live tails replay prefixes. v1 presents verified final text only.
+        if await self.wait(timeout) and self.state.status == "completed" and self.state.text:
+            yield self.state.text
 
 
 @dataclass
 class _Stream:
-    connected: asyncio.Event = field(default_factory=asyncio.Event)
+    connected: asyncio.Event
     task: asyncio.Task[None] | None = None
-    catch_up_task: asyncio.Task[None] | None = None
     closing: bool = False
 
 
 class SessionTracker:
-    """Owns live turn state, session streams, approvals and their persistence."""
+    """Own session access, single-request leases, streams and a durable outbox."""
 
-    def __init__(
-        self,
-        hass: HomeAssistant,
-        entry_id: str,
-        client: OmnigentClient,
-        policy: Policy,
-        *,
-        track_limit_seconds: float,
-        on_auth_failed: Callable[[], None],
-    ) -> None:
-        self._hass = hass
-        self._entry_id = entry_id
-        self._client = client
-        self.policy = policy
-        self._track_limit = track_limit_seconds
-        self._on_auth_failed = on_auth_failed
-        self._store: Store[dict[str, Any]] = Store(
-            hass, STORE_VERSION, f"{DOMAIN}.{entry_id}.tracker"
-        )
+    def __init__(self, hass: HomeAssistant, entry_id: str, client: OmnigentClient, policy: Policy, *,
+                 track_limit_seconds: float, on_auth_failed: Callable[[], None]) -> None:
+        self._hass, self._entry_id, self._client = hass, entry_id, client
+        self.policy, self._track_limit, self._on_auth_failed = policy, track_limit_seconds, on_auth_failed
+        self._store: Store[dict[str, Any]] = Store(hass, STORE_VERSION, f"{DOMAIN}.{entry_id}.tracker")
+        self._store_lock = asyncio.Lock()
         self._created: dict[str, float] = {}
         self._conversations: dict[str, dict[str, Any]] = {}
         self._handles: dict[str, TurnHandle] = {}
         self._running: dict[str, list[TurnHandle]] = {}
         self._streams: dict[str, _Stream] = {}
+        self._locks: dict[str, asyncio.Lock] = {}
+        self._tasks: set[asyncio.Task[None]] = set()
         self._approvals: dict[str, dict[str, str]] = {}
+        self._approval_ids: dict[str, set[str]] = {}
+        self.approval_generation = 0
         self._listeners: list[Callable[[], None]] = []
         self._turn_listeners: list[Callable[[TurnState], None]] = []
         self._approval_listeners: list[Callable[[dict[str, str]], None]] = []
         self._unsub_limits: CALLBACK_TYPE | None = None
         self._closed = False
 
-    # ---- lifecycle -------------------------------------------------------
+    def _spawn(self, work: Coroutine[Any, Any, None], name: str) -> asyncio.Task[None]:
+        task = self._hass.async_create_background_task(work, f"{DOMAIN} {name}")
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
 
     async def async_load(self) -> None:
         data = await self._store.async_load() or {}
-        self._created = {str(k): float(v) for k, v in (data.get("created") or {}).items()}
-        self._conversations = {
-            str(k): dict(v) for k, v in (data.get("conversations") or {}).items()
-        }
+        self._created = {str(key): float(value) for key, value in (data.get("created") or {}).items()}
+        self._conversations = {str(key): dict(value) for key, value in (data.get("conversations") or {}).items() if key.startswith("scoped:")}
         for raw in data.get("turns") or []:
             state = TurnState.from_dict(raw)
-            if state.done:
+            state.restored = True
+            handle = TurnHandle(state)
+            self._handles[state.handle] = handle
+            try:
+                await self.authorize_turn(state)
+            except (PolicyDenied, OmnigentApiError):
+                state.status, state.text, state.error = "untracked", "", "Access could not be revalidated after restart"
+                state.delivery_pending = state.event_pending = False
+                handle._finish()
                 continue
-            state.background = True  # whoever asked is gone
-            self._register(TurnHandle(state))
-        for session_id in list(self._running):
-            self._ensure_stream(session_id, catch_up_first=True)
-        self._unsub_limits = async_track_time_interval(
-            self._hass, self._check_limits, timedelta(seconds=60)
-        )
+            if state.done:
+                handle._finish()
+                if state.event_pending:
+                    self._spawn(self._commit_finish(handle), "restore event")
+            elif not state.sent:
+                state.background = True
+                self._finish(handle, "unknown", error="Submission was interrupted; it will not be retried")
+            else:
+                state.background = True
+                self._register(handle)
+                self._ensure_stream(state.session_id)
+        self._unsub_limits = async_track_time_interval(self._hass, self._check_limits, timedelta(seconds=60))
+        await self._persist()
 
     async def async_shutdown(self) -> None:
         self._closed = True
-        if self._unsub_limits is not None:
+        if self._unsub_limits:
             self._unsub_limits()
             self._unsub_limits = None
-        tasks = [
-            task
-            for stream in self._streams.values()
-            for task in (stream.task, stream.catch_up_task)
-            if task is not None
-        ]
+        tasks = list(self._tasks) + [stream.task for stream in self._streams.values() if stream.task]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         self._streams.clear()
-        await self._store.async_save(self._data())
+        await self._persist()
 
     def _ensure_open(self) -> None:
         if self._closed:
             raise OmnigentApiError("Omnigent tracker is closed")
 
-    # ---- queries ---------------------------------------------------------
-
     def session_url(self, session_id: str) -> str:
-        return self._client.session_url(session_id)
+        return self._client.session_url(session_id) if session_id else self._client.server_url
 
     def is_created_here(self, session_id: str) -> bool:
         return session_id in self._created
 
     def get_turn(self, handle: str) -> TurnState | None:
         turn = self._handles.get(handle)
-        return turn.state if turn is not None else None
+        return turn.state if turn else None
+
+    async def read_turn(self, handle: str, principal: str) -> TurnState | None:
+        state = self.get_turn(handle)
+        if state is not None:
+            if state.principal != principal:
+                raise PolicyDenied("This request belongs to a different caller.")
+            await self.authorize_turn(state)
+        return state
 
     @property
     def active_turns(self) -> list[TurnState]:
-        return [h.state for handles in self._running.values() for h in handles]
+        return [handle.state for handle in self._handles.values() if not handle.state.done]
+
+    @property
+    def pending_deliveries(self) -> list[TurnState]:
+        return [handle.state for handle in self._handles.values() if handle.state.done and handle.state.delivery_pending]
 
     @property
     def approvals(self) -> dict[str, dict[str, str]]:
         return dict(self._approvals)
 
     def snapshot(self) -> dict[str, Any]:
-        return {
-            "created_sessions": len(self._created),
-            "open_streams": sorted(self._streams),
-            "approvals": sorted(self._approvals),
-            "active_turns": [
-                {
-                    "session_id": s.session_id,
-                    "origin": s.origin,
-                    "started_at": s.started_at,
-                    "background": s.background,
-                }
-                for s in self.active_turns
-            ],
-        }
-
-    # ---- listeners -------------------------------------------------------
+        return {"created_sessions": len(self._created), "open_streams": sorted(self._streams),
+                "approvals": sorted(self._approvals), "active_turns": [
+                    {"session_id": state.session_id, "origin": state.origin, "started_at": state.started_at,
+                     "background": state.background} for state in self.active_turns]}
 
     @callback
     def async_add_listener(self, listener: Callable[[], None]) -> CALLBACK_TYPE:
@@ -276,9 +275,7 @@ class SessionTracker:
         return lambda: self._turn_listeners.remove(listener)
 
     @callback
-    def async_add_approval_listener(
-        self, listener: Callable[[dict[str, str]], None]
-    ) -> CALLBACK_TYPE:
+    def async_add_approval_listener(self, listener: Callable[[dict[str, str]], None]) -> CALLBACK_TYPE:
         self._approval_listeners.append(listener)
         return lambda: self._approval_listeners.remove(listener)
 
@@ -287,120 +284,168 @@ class SessionTracker:
         for listener in list(self._listeners):
             listener()
 
-    # ---- sessions --------------------------------------------------------
+    def check_session(self, info: SessionInfo) -> None:
+        self.policy.check_message(project_id=info.project_id, created_here=self.is_created_here(info.id),
+                                  agent_id=info.agent_id, harness=info.harness, permission_mode=info.permission_mode,
+                                  label=info.title or info.id)
+
+    async def authorize_turn(self, state: TurnState) -> None:
+        await self.policy.async_check_principal(self._hass, state.principal)
+        if state.subentry_id:
+            entry = self._hass.config_entries.async_get_entry(self._entry_id)
+            subentry = entry.subentries.get(state.subentry_id) if entry else None
+            if subentry is None:
+                raise PolicyDenied("This conversation agent no longer exists.")
+            users = subentry.data.get("allowed_users") or []
+            if users and state.principal.startswith("user:") and state.principal[5:] not in users:
+                raise PolicyDenied("This user no longer has access to the conversation agent.")
+        if state.session_id:
+            self.check_session(await self._client.get_session(state.session_id))
 
     async def start_session(self, agent_id: str, *, title: str | None = None) -> str:
         self._ensure_open()
         launch = self.policy.agent_launch(agent_id)
-        assert self.policy.home_project_id is not None  # agent_launch guarantees it
+        agents = await self._client.list_agents()
+        agent = next((agent for agent in agents if agent.id == agent_id), None)
+        if agent is None or agent.harness != self.policy._agents[agent_id].get("harness"):
+            raise PolicyDenied("This agent's harness changed; save its launch settings again.")
+        self._ensure_open()
         session_id = await self._client.create_session(
-            agent_id=launch.agent_id,
-            host_id=launch.host_id,
-            workspace=launch.workspace,
-            project_id=self.policy.home_project_id,
-            permission_mode=launch.permission_mode,
-            title=title or f"Home Assistant: {launch.name}",
-            labels={LABEL_ENTRY: self._entry_id},
-        )
+            agent_id=launch.agent_id, host_id=launch.host_id, workspace=launch.workspace,
+            project_id=self.policy.home_project_id, permission_mode=launch.permission_mode,
+            title=title or f"Home Assistant: {launch.name}", labels={LABEL_ENTRY: self._entry_id})
         self._created[session_id] = time.time()
-        if len(self._created) > _KEEP_CREATED:
-            for old in sorted(self._created, key=self._created.__getitem__)[:-_KEEP_CREATED]:
-                del self._created[old]
-        self._save()
+        await self._persist()
         return session_id
 
-    async def session_for_conversation(
-        self, *, conversation_id: str | None, scope: str, agent_id: str, idle_seconds: float
-    ) -> str:
-        """Reuse the conversation's session, else the scope's recent one, else start one."""
-        now = time.time()
-        keys = [f"scope:{scope}"]
-        if conversation_id is not None:
-            keys.insert(0, f"conv:{conversation_id}")
-        session_id: str | None = None
-        for key in keys:
+    async def session_for_conversation(self, *, conversation_id: str | None, scope: str,
+                                       agent_id: str, idle_seconds: float) -> str:
+        self.policy.agent_launch(agent_id)
+        if conversation_id is None:
+            return await self.start_session(agent_id)
+        key = f"scoped:{scope}:{conversation_id}"
+        async with self._locks.setdefault(key, asyncio.Lock()):
+            now = time.time()
             record = self._conversations.get(key)
-            if (
-                record
-                and record.get("agent_id") == agent_id
-                and now - float(record.get("last_used", 0)) < idle_seconds
-            ):
+            if record and record.get("agent_id") == agent_id and now - record["last_used"] < idle_seconds:
                 session_id = str(record["session_id"])
-                break
-        if session_id is None:
-            session_id = await self.start_session(agent_id)
-        for key in keys:
-            self._conversations[key] = {
-                "session_id": session_id,
-                "agent_id": agent_id,
-                "last_used": now,
-            }
-        if len(self._conversations) > _KEEP_CONVERSATIONS:
-            oldest = sorted(self._conversations, key=lambda k: self._conversations[k]["last_used"])
-            for key in oldest[: len(self._conversations) - _KEEP_CONVERSATIONS]:
-                del self._conversations[key]
-        self._save()
-        return session_id
+            else:
+                session_id = await self.start_session(agent_id)
+            self._conversations[key] = {"session_id": session_id, "agent_id": agent_id, "last_used": now}
+            if len(self._conversations) > _KEEP_CONVERSATIONS:
+                del self._conversations[min(self._conversations, key=lambda item: self._conversations[item]["last_used"])]
+            await self._persist()
+            return session_id
 
     @callback
     def forget_session(self, session_id: str) -> None:
-        for key in [k for k, v in self._conversations.items() if v.get("session_id") == session_id]:
+        for key in [key for key, value in self._conversations.items() if value.get("session_id") == session_id]:
             del self._conversations[key]
         self._save()
 
     async def read_session(self, session_id: str) -> tuple[SessionInfo, str | None]:
         info = await self._client.get_session(session_id)
-        self.policy.check_message(
-            project_id=info.project_id,
-            created_here=self.is_created_here(session_id),
-            label=info.title or session_id,
-        )
+        self.check_session(info)
         return info, await self._client.latest_assistant_text(session_id)
 
-    # ---- turns -----------------------------------------------------------
-
-    async def start_turn(
-        self, session_id: str, text: str, *, origin: str, satellite_id: str | None = None
-    ) -> TurnHandle:
+    @callback
+    def begin_turn(self, text: str, *, origin: str, principal: str, agent_id: str | None = None,
+                   session_id: str | None = None, satellite_id: str | None = None,
+                   conversation_id: str | None = None, scope: str = "", idle_seconds: float = 3600,
+                   subentry_id: str | None = None) -> TurnHandle:
+        """Return a handle before launch/POST so the voice deadline covers all HTTP."""
         self._ensure_open()
-        info = await self._client.get_session(session_id)
-        self._ensure_open()
-        created_at = self._created.get(session_id)
-        self.policy.check_message(
-            project_id=info.project_id,
-            created_here=created_at is not None,
-            label=info.title or session_id,
-        )
-        if info.runner_online is False and (
-            created_at is None or time.time() - created_at > HOST_OFFLINE_GRACE_SECONDS
-        ):
-            raise HostOffline(f"The host for {info.title or session_id} is offline")
-        busy = info.status in ("running", "waiting") and not self._running.get(session_id)
-        state = TurnState(
-            handle=uuid.uuid4().hex,
-            session_id=session_id,
-            agent_name=info.agent_name or "Omnigent",
-            origin=origin,
-            started_at=time.time(),
-            satellite_id=satellite_id,
-            skip_finishes=1 if busy else 0,
-        )
+        name = self.policy.agent_launch(agent_id).name if agent_id else "Omnigent"
+        state = TurnState(uuid.uuid4().hex, session_id or "", name, origin, time.time(),
+                          satellite_id=satellite_id, status="submitting", principal=principal,
+                          subentry_id=subentry_id)
         handle = TurnHandle(state)
-        self._register(handle)
-        try:
-            connected = self._ensure_stream(session_id)
-            with contextlib.suppress(TimeoutError):
-                async with asyncio.timeout(STREAM_CONNECT_TIMEOUT):
-                    await connected.wait()
-            self._ensure_open()
-            state.item_id = await self._client.send_message(session_id, text)
-            state.sent = True
-        except BaseException:
-            self._unregister(handle)
-            raise
-        self._save()
-        self._notify()
+        self._handles[state.handle] = handle
+
+        async def launch() -> None:
+            try:
+                await self._persist()
+                target = session_id
+                if target is None:
+                    assert agent_id is not None
+                    target = await self.session_for_conversation(conversation_id=conversation_id,
+                        scope=scope, agent_id=agent_id, idle_seconds=idle_seconds)
+                state.session_id = target
+                await self.start_turn(target, text, origin=origin, satellite_id=satellite_id,
+                                      principal=principal, _handle=handle)
+            except SessionBusy as err:
+                self._finish(handle, "busy", error=str(err))
+            except (PolicyDenied, OmnigentApiError) as err:
+                if isinstance(err, AuthExpired):
+                    self._on_auth_failed()
+                self._finish(handle, "failed", error=str(err))
+        self._spawn(launch(), "submit")
         return handle
+
+    async def start_turn(self, session_id: str, text: str, *, origin: str,
+                         satellite_id: str | None = None, principal: str = "automation",
+                         _handle: TurnHandle | None = None) -> TurnHandle:
+        self._ensure_open()
+        async with self._locks.setdefault(session_id, asyncio.Lock()):
+            self._ensure_open()
+            await self.policy.async_check_principal(self._hass, principal)
+            running = self._running.get(session_id)
+            if running:
+                raise SessionBusy(running[0].handle)
+            info = await self._client.get_session(session_id)
+            self._ensure_open()
+            self.check_session(info)
+            if info.status in ("running", "waiting") or info.pending_approvals:
+                raise SessionBusy()
+            created_at = self._created.get(session_id)
+            if info.runner_online is False and (created_at is None or time.time() - created_at > HOST_OFFLINE_GRACE_SECONDS):
+                raise HostOffline("That agent's computer is offline right now.")
+            handle = _handle or TurnHandle(TurnState(uuid.uuid4().hex, session_id, info.agent_name or "Omnigent",
+                origin, time.time(), satellite_id=satellite_id, principal=principal))
+            state = handle.state
+            state.agent_name = info.agent_name or state.agent_name
+            self._register(handle)
+            try:
+                connected = self._ensure_stream(session_id)
+                with contextlib.suppress(TimeoutError):
+                    async with asyncio.timeout(STREAM_CONNECT_TIMEOUT):
+                        await connected.wait()
+                self._ensure_open()
+                if state.done:
+                    return handle
+                state.posting = True
+                await self._persist()
+                receipt = await self._client.send_message(session_id, text, stable_id=state.handle)
+                state.item_id, state.pending_id, state.posting = receipt.item_id, receipt.pending_id, False
+                if receipt.denied or receipt.rejected or not receipt.queued:
+                    handle.pending_events.clear()
+                    self._finish(handle, "denied" if receipt.denied else "failed",
+                                 error=receipt.reason or "The message was not accepted")
+                    return handle
+                state.sent, state.status = True, RUNNING
+                await self._persist()
+                pending, handle.pending_events = handle.pending_events, []
+                for event in pending:
+                    self._handle_event(session_id, event)
+            except (CannotConnect, ServerError) as err:
+                if state.posting:
+                    self._finish(handle, "unknown", error="The send receipt was lost; check Omnigent before retrying")
+                    return handle
+                self._unregister(handle)
+                raise err
+            except BaseException:
+                if state.posting:
+                    state.status, state.text = "unknown", ""
+                    state.error = "Submission interrupted; it will not be retried"
+                    state.finished_at, state.event_pending = time.time(), True
+                    state.delivery_pending = state.background
+                    await asyncio.shield(self._persist())
+                else:
+                    self._unregister(handle)
+                raise
+            self._save()
+            self._notify()
+            return handle
 
     @callback
     def _register(self, handle: TurnHandle) -> None:
@@ -410,95 +455,87 @@ class SessionTracker:
     @callback
     def _unregister(self, handle: TurnHandle) -> None:
         self._handles.pop(handle.handle, None)
-        running = self._running.get(handle.state.session_id)
-        if running is not None and handle in running:
+        running = self._running.get(handle.state.session_id, [])
+        if handle in running:
             running.remove(handle)
-            if not running:
-                del self._running[handle.state.session_id]
+        if not running:
+            self._running.pop(handle.state.session_id, None)
         self._close_stream_if_idle(handle.state.session_id)
 
     def _idle(self, session_id: str) -> bool:
         return not self._running.get(session_id)
 
     @callback
-    def _finish(
-        self, handle: TurnHandle, status: str, *, text: str | None = None, error: str | None = None
-    ) -> None:
+    def _finish(self, handle: TurnHandle, status: str, *, text: str | None = None, error: str | None = None) -> None:
         state = handle.state
         if state.done:
             return
-        if text:
-            state.text = text
-        state.status = status
-        state.error = error
-        state.finished_at = time.time()
-        running = self._running.get(state.session_id)
-        if running is not None and handle in running:
+        state.text, state.status, state.error = (text or "")[:_RESULT_MAX_CHARS], status, error
+        state.finished_at, state.event_pending = time.time(), True
+        state.delivery_pending = state.background and state.origin in ("voice", "tool") and status != "untracked"
+        running = self._running.get(state.session_id, [])
+        if handle in running:
             running.remove(handle)
-            if not running:
-                del self._running[state.session_id]
+        if not running:
+            self._running.pop(state.session_id, None)
+        self._close_stream_if_idle(state.session_id)
+        self._spawn(self._commit_finish(handle), "commit result")
+
+    async def _commit_finish(self, handle: TurnHandle) -> None:
+        state = handle.state
+        try:
+            await self.authorize_turn(state)
+        except (PolicyDenied, OmnigentApiError):
+            state.status, state.text, state.error = "untracked", "", "Access could not be revalidated"
+            state.delivery_pending = False
+        await self._persist()
         handle._finish()
-        event = EVENT_TURN_FINISHED if status == "completed" else EVENT_TURN_FAILED
-        self._hass.bus.async_fire(event, self._turn_event_data(state))
+        if state.event_pending:
+            event = EVENT_TURN_FINISHED if state.status == "completed" else EVENT_TURN_FAILED
+            self._hass.bus.async_fire(event, self._turn_event_data(state))
+            state.event_pending = False
         for listener in list(self._turn_listeners):
             listener(state)
-        self._close_stream_if_idle(state.session_id)
         self._prune()
-        self._save()
+        await self._persist()
         self._notify()
 
-    @callback
-    def _finish_all(
-        self, session_id: str, status: str, *, text: str | None = None, error: str | None = None
-    ) -> None:
-        handles = list(self._running.get(session_id, []))
-        for index, handle in enumerate(handles):
-            last = index == len(handles) - 1
-            self._finish(handle, status, text=text if last else None, error=error)
+    async def mark_delivery(self, state: TurnState, *, speech_attempted: bool = False, done: bool = False) -> None:
+        if speech_attempted:
+            state.speech_attempted = True
+        if done:
+            state.delivery_pending = False
+        await self._persist()
 
     def _turn_event_data(self, state: TurnState) -> dict[str, Any]:
-        return {
-            "entry_id": self._entry_id,
-            "handle": state.handle,
-            "session_id": state.session_id,
-            "agent": state.agent_name,
-            "status": state.status,
-            "summary": summarize_for_speech(state.text),
-            "reply": state.text[:LLM_REPLY_LIMIT],
-            "url": self.session_url(state.session_id),
-            "origin": state.origin,
-            "background": state.background,
-        }
+        return {"entry_id": self._entry_id, "handle": state.handle, "session_id": state.session_id,
+                "agent": state.agent_name, "status": state.status, "summary": summarize_for_speech(state.text),
+                "reply": state.text[:LLM_REPLY_LIMIT], "url": self.session_url(state.session_id),
+                "origin": state.origin, "background": state.background}
 
     @callback
     def _prune(self) -> None:
-        finished = [h for h in self._handles.values() if h.state.done]
-        for handle in finished[: max(0, len(finished) - _KEEP_FINISHED)]:
+        finished = [handle for handle in self._handles.values() if handle.state.done
+                    and not handle.state.delivery_pending and not handle.state.event_pending]
+        for handle in finished[:-_KEEP_FINISHED]:
             del self._handles[handle.handle]
 
     @callback
     def _check_limits(self, _now: datetime | None = None) -> None:
-        cutoff = time.time() - self._track_limit
-        for handles in list(self._running.values()):
-            for handle in list(handles):
-                if handle.state.started_at < cutoff:
-                    self._finish(
-                        handle, "untracked", error="Stopped following after the time limit"
-                    )
-
-    # ---- approvals -------------------------------------------------------
+        for state in self.active_turns:
+            if state.started_at < time.time() - self._track_limit:
+                self._finish(self._handles[state.handle], "untracked", error="Stopped following after the time limit")
+        for state in self.pending_deliveries:
+            for listener in list(self._turn_listeners):
+                listener(state)
 
     @callback
-    def note_approval(self, session_id: str, *, title: str, message: str) -> None:
-        if session_id in self._approvals:
+    def note_approval(self, session_id: str, *, title: str, message: str, revision: str = "", count: int = 1) -> None:
+        old = self._approvals.get(session_id)
+        if old and (not revision or old.get("revision") == revision):
             return
-        approval = {
-            "entry_id": self._entry_id,
-            "session_id": session_id,
-            "title": title,
-            "message": message,
-            "url": self.session_url(session_id),
-        }
+        approval = {"entry_id": self._entry_id, "session_id": session_id, "title": title, "message": message,
+                    "url": self.session_url(session_id), "revision": revision, "count": str(count)}
         self._approvals[session_id] = approval
         self._hass.bus.async_fire(EVENT_APPROVAL_NEEDED, approval)
         for listener in list(self._approval_listeners):
@@ -506,53 +543,29 @@ class SessionTracker:
         self._notify()
 
     @callback
-    def sync_approvals(self, pending: dict[str, dict[str, str]]) -> None:
-        """Make the approval set match the coordinator's view of pending sessions."""
-        removed = [sid for sid in self._approvals if sid not in pending]
+    def sync_approvals(self, pending: dict[str, dict[str, str]], *, generation: int | None = None) -> None:
+        if generation is not None and generation != self.approval_generation:
+            return
+        removed = set(self._approvals) - set(pending)
         for session_id in removed:
             del self._approvals[session_id]
+            self._approval_ids.pop(session_id, None)
         for session_id, info in pending.items():
-            self.note_approval(
-                session_id,
-                title=info.get("title") or session_id,
+            self.note_approval(session_id, title=info.get("title") or session_id,
                 message=info.get("message") or "Waiting for your approval",
-            )
+                revision=info.get("revision", ""), count=int(info.get("count", "1")))
         if removed:
             self._notify()
 
-    # ---- streams ---------------------------------------------------------
-
     @callback
     def _ensure_stream(self, session_id: str, *, catch_up_first: bool = False) -> asyncio.Event:
-        if self._closed:
-            connected = asyncio.Event()
-            connected.set()
-            return connected
         stream = self._streams.get(session_id)
         if stream is None or stream.closing or stream.task is None or stream.task.done():
-            stream = _Stream()
+            stream = _Stream(asyncio.Event())
             self._streams[session_id] = stream
             stream.task = self._hass.async_create_background_task(
-                self._stream_loop(session_id, stream, catch_up_first=catch_up_first),
-                f"{DOMAIN} stream {session_id}",
-            )
+                self._stream_loop(session_id, stream), f"{DOMAIN} stream {session_id}")
         return stream.connected
-
-    @callback
-    def _on_connected(self, session_id: str, stream: _Stream) -> None:
-        """Stream is live: release waiters, then reconcile with the server's snapshot."""
-        stream.connected.set()
-        self._cancel_catch_up(stream)
-        if not self._closed:
-            stream.catch_up_task = self._hass.async_create_background_task(
-                self._catch_up(session_id), f"{DOMAIN} catch-up {session_id}"
-            )
-
-    @staticmethod
-    def _cancel_catch_up(stream: _Stream) -> None:
-        if stream.catch_up_task is not None and stream.catch_up_task is not asyncio.current_task():
-            stream.catch_up_task.cancel()
-        stream.catch_up_task = None
 
     @callback
     def _close_stream_if_idle(self, session_id: str) -> None:
@@ -566,56 +579,77 @@ class SessionTracker:
     @callback
     def _handle_event(self, session_id: str, event: StreamEvent) -> None:
         running = self._running.get(session_id)
-        if isinstance(event, ApprovalRequested):
-            title = running[0].state.agent_name if running else "Omnigent"
-            self.note_approval(session_id, title=title, message=event.message)
-            return
         if not running:
             return
-        head = running[0]
-        if isinstance(event, TextDelta):
-            if head.state.skip_finishes:
-                return
-            head.state.text += event.text
-            head._push(event.text)
+        handle, state = running[0], running[0].state
+        if isinstance(event, ApprovalRequested):
+            self.approval_generation += 1
+            self._approval_ids.setdefault(session_id, set()).add(event.elicitation_id)
+            self.note_approval(session_id, title=state.agent_name, message=event.message,
+                revision=event.elicitation_id, count=len(self._approval_ids[session_id]))
+            return
+        if isinstance(event, ApprovalResolved):
+            self.approval_generation += 1
+            ids = self._approval_ids.get(session_id, set())
+            ids.discard(event.elicitation_id)
+            if not ids:
+                self._approvals.pop(session_id, None)
+            self._notify()
+            return
+        if not state.sent:
+            if state.posting:
+                if len(handle.pending_events) >= 1000:
+                    self._finish(handle, "unknown", error="Too many events before the send receipt")
+                else:
+                    handle.pending_events.append(event)
+            return
+        if isinstance(event, InputConsumed) and event.role == "user":
+            if event.item_id in (state.item_id, state.handle) or (state.pending_id and event.pending_id == state.pending_id):
+                state.item_id, state.input_consumed = event.item_id, True
+            else:
+                self._finish(handle, "unknown", error="Another input reached this session; open Omnigent for the combined result")
+        elif isinstance(event, ResponseStarted):
+            if state.response_id and state.response_id != event.response_id:
+                self._finish(handle, "unknown", error="The session changed responses before this request completed")
+            elif state.input_consumed:
+                state.response_id = event.response_id
         elif isinstance(event, TurnFinished):
-            if head.state.skip_finishes:
-                head.state.skip_finishes -= 1
-                return
-            self._finish(head, event.status, text=event.text, error=event.error)
-        elif isinstance(event, StatusChanged) and event.status == "failed":
-            self._finish_all(session_id, "failed", error="The session failed")
+            if not state.input_consumed or not event.response_id or (state.response_id and state.response_id != event.response_id):
+                self._finish(handle, "unknown", error="The response could not be attributed to this request")
+            else:
+                state.response_id = event.response_id
+                self._finish(handle, event.status, text=event.text, error=event.error)
+        elif isinstance(event, StatusChanged) and event.status in ("idle", "failed"):
+            self._spawn(self._catch_up(session_id), "status reconciliation")
+        self._save()
 
-    async def _stream_loop(self, session_id: str, stream: _Stream, *, catch_up_first: bool) -> None:
+    async def _stream_loop(self, session_id: str, stream: _Stream) -> None:
         delay = 1.0
         try:
-            if catch_up_first:
-                await self._catch_up(session_id)
-            while not self._idle(session_id):
+            while not self._idle(session_id) and not self._closed:
                 stream.connected.clear()
                 try:
-                    async with contextlib.aclosing(
-                        self._client.stream_events(
-                            session_id,
-                            on_connected=lambda: self._on_connected(session_id, stream),
-                        )
-                    ) as events:
+                    def connected() -> None:
+                        stream.connected.set()
+                        self._spawn(self._catch_up(session_id), "connected reconciliation")
+                    async with contextlib.aclosing(self._client.stream_events(session_id, on_connected=connected)) as events:
                         async for event in events:
                             delay = 1.0
                             self._handle_event(session_id, event)
                             if self._idle(session_id):
                                 return
                 except AuthExpired:
-                    self._finish_all(session_id, "failed", error="Omnigent sign-in has ended")
                     self._on_auth_failed()
+                    if not self._idle(session_id):
+                        self._finish(self._running[session_id][0], "failed", error="Omnigent sign-in has ended")
                     return
                 except NotFound:
-                    self._finish_all(session_id, "failed", error="The session no longer exists")
+                    if not self._idle(session_id):
+                        self._finish(self._running[session_id][0], "failed", error="The session no longer exists")
                     return
-                except OmnigentApiError as err:
-                    _LOGGER.debug("Stream for %s ended: %s", session_id, err)
-                self._cancel_catch_up(stream)
-                stream.connected.set()  # don't hold up start_turn while backing off
+                except OmnigentApiError:
+                    _LOGGER.debug("Omnigent stream disconnected")
+                stream.connected.set()
                 await self._catch_up(session_id)
                 if self._idle(session_id):
                     return
@@ -623,59 +657,52 @@ class SessionTracker:
                 delay = min(delay * 2, STREAM_BACKOFF_CAP)
         finally:
             stream.closing = True
-            self._cancel_catch_up(stream)
             stream.connected.set()
             if self._streams.get(session_id) is stream:
                 del self._streams[session_id]
 
     async def _catch_up(self, session_id: str) -> None:
-        """Finish sent turns the server already answered (after a drop, restart or reconnect)."""
-        sent = [h for h in self._running.get(session_id, []) if h.state.sent]
-        if not sent:
+        running = self._running.get(session_id)
+        if not running or not running[0].state.sent:
             return
-
-        def still_running() -> list[TurnHandle]:
-            running = self._running.get(session_id, [])
-            return [h for h in sent if h in running]
-
+        handle, state = running[0], running[0].state
         try:
             info = await self._client.get_session(session_id)
-            if info.status == "failed":
-                for handle in still_running():
-                    self._finish(handle, "failed", error="The session failed")
+            self.check_session(info)
+            if state.done or handle not in self._running.get(session_id, []):
                 return
-            if info.status != "idle":
+            items = await self._client.session_items(session_id)
+            if state.done:
                 return
-            text = await self._client.latest_assistant_text(
-                session_id, after_item_id=sent[-1].state.item_id
-            )
-        except NotFound:
-            self._finish_all(session_id, "failed", error="The session no longer exists")
-            return
+            own = next((index for index, item in enumerate(items) if item.get("id") in (state.item_id, state.handle)), None)
+            if own is not None:
+                state.item_id, state.input_consumed = str(items[own]["id"]), True
+                if any(item.get("type") == "message" and item.get("role") == "user" for item in items[own + 1:]):
+                    self._finish(handle, "unknown", error="Other input appeared during the request")
+                    return
+            if state.pending_id and state.pending_id in info.pending_input_ids:
+                return
+            if info.status in ("idle", "failed"):
+                self._finish(handle, "unknown", error="A terminal event was missed; check Omnigent for the outcome")
+        except PolicyDenied:
+            self._finish(handle, "untracked", error="This session is no longer allowed")
         except AuthExpired:
-            self._finish_all(session_id, "failed", error="Omnigent sign-in has ended")
             self._on_auth_failed()
+            self._finish(handle, "untracked", error="Sign in again before checking this request")
+        except NotFound:
+            self._finish(handle, "untracked", error="The session no longer exists")
+        except OmnigentApiError:
             return
-        except OmnigentApiError as err:
-            _LOGGER.debug("Catch-up for %s failed: %s", session_id, err)
-            return
-        if text is None:
-            return  # idle but no reply after ours yet; keep following
-        remaining = still_running()
-        for index, handle in enumerate(remaining):
-            self._finish(handle, "completed", text=text if index == len(remaining) - 1 else None)
-
-    # ---- persistence -----------------------------------------------------
 
     def _data(self) -> dict[str, Any]:
-        return {
-            "created": self._created,
-            "conversations": self._conversations,
-            "turns": [s.as_dict() for s in self.active_turns if s.sent],
-        }
+        return {"created": self._created, "conversations": self._conversations,
+                "turns": [handle.state.as_dict() for handle in self._handles.values()]}
+
+    async def _persist(self) -> None:
+        async with self._store_lock:
+            await self._store.async_save(self._data())
 
     @callback
     def _save(self) -> None:
-        if self._closed:
-            return
-        self._store.async_delay_save(self._data, 1)
+        if not self._closed:
+            self._store.async_delay_save(self._data, 1)
