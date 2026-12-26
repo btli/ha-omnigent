@@ -5,7 +5,7 @@
         "title": "Connect to Omnigent",
         "description": "Enter the address of your Omnigent server.",
         "data": { "server_url": "Server URL" },
-        "data_description": { "server_url": "For example https://omnigent.example.com" }
+        "data_description": { "server_url": "For example {example_url}" }
       },
       "reauth_confirm": {
         "title": "Sign in to Omnigent again",

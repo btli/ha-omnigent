@@ -95,7 +95,12 @@ class OmnigentConfigFlow(ConfigFlow, domain=DOMAIN):
                     errors["base"] = "unsupported_auth_mode"
         default = (user_input or {}).get(CONF_SERVER_URL, "")
         schema = vol.Schema({vol.Required(CONF_SERVER_URL, default=default): str})
-        return self.async_show_form(step_id="user", data_schema=schema, errors=errors)
+        return self.async_show_form(
+            step_id="user",
+            data_schema=schema,
+            errors=errors,
+            description_placeholders={"example_url": "https://omnigent.example.com"},
+        )
 
     async def async_step_login(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         assert self._server_url is not None
