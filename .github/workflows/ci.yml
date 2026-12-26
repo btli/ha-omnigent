@@ -2,32 +2,73 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
+    tags:
+      - "v*"
   pull_request:
+  schedule:
+    - cron: "23 9 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
-  tests:
+  python:
+    name: Ruff + mypy + pytest
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          checksum: 04f8b82f5d47f0512dcd32c67a4a6f16a0ea27c81537c338fd0ad6b23cebe829
+          enable-cache: true
           python-version: "3.14"
-      - run: pip install -r requirements_test.txt
-      - run: ruff check . && ruff format --check .
-      - run: mypy
-      - run: pytest -q
-
-  hassfest:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: home-assistant/actions/hassfest@master
+          version: "0.11.29"
+      - name: Sync locked environment
+        run: uv sync --locked
+      - name: Verify tag matches manifest version
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          manifest_version="$(uv run python -c 'import json; print(json.load(open("custom_components/omnigent/manifest.json", encoding="utf-8"))["version"])')"
+          test "${GITHUB_REF_NAME#v}" = "${manifest_version}"
+      - name: Lint
+        run: uv run ruff check .
+      - name: Check formatting
+        run: uv run ruff format --check .
+      - name: Type check
+        run: uv run mypy
+      - name: Test
+        run: uv run pytest -q
 
   hacs:
+    name: HACS validation
     runs-on: ubuntu-latest
+    permissions: {}
     steps:
-      - uses: hacs/action@main
+      # The reviewed wrapper is commit-pinned, but it deliberately invokes the
+      # mutable ghcr.io/hacs/action:main validator image in an isolated job.
+      - uses: hacs/action@1ebf01c408f29afcb6406bd431bc98fd8cbb15aa
         with:
           category: integration
           ignore: brands
+          comment: "false"
+
+  hassfest:
+    name: Home Assistant hassfest
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      # This pinned wrapper invokes an upstream-managed validator image; the
+      # isolated hassfest job is intentionally not fully reproducible.
+      - uses: home-assistant/actions/hassfest@9e9565e68f5a70d874202871f4c4064d23814235
