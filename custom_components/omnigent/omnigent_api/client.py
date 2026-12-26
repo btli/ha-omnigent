@@ -10,8 +10,16 @@ from urllib.parse import quote
 import aiohttp
 
 from .auth import REQUEST_TIMEOUT, TRANSPORT_ERRORS, TokenSource, read_json_object
-from .errors import AuthExpired, CannotConnect, NotFound, OmnigentApiError, RateLimited, ServerError
-from .models import MANAGED_HOST, Agent, Host, Project, SessionInfo
+from .errors import (
+    AuthExpired,
+    CannotConnect,
+    NotFound,
+    OmnigentApiError,
+    RateLimited,
+    ServerError,
+    UnsupportedServer,
+)
+from .models import MANAGED_HOST, Agent, Host, Project, SendReceipt, SessionInfo
 from .sse import StreamEvent, iter_sse_events, message_text
 
 _LOGGER = logging.getLogger(__name__)
@@ -80,6 +88,7 @@ class OmnigentClient:
                 json=json_body,
                 headers={"Authorization": f"Bearer {token}"},
                 timeout=REQUEST_TIMEOUT,
+                allow_redirects=False,
             ) as resp:
                 _LOGGER.debug("%s %s -> %s", method, path, resp.status)
                 try:
@@ -124,6 +133,8 @@ class OmnigentClient:
             params = {"limit": "100"} if after is None else {"limit": "100", "after": after}
             body = await self._request_object("GET", "/v1/agents", params=params)
             agents.extend(Agent.from_json(a) for a in body.get("data") or [])
+            if any(agent.harness is None for agent in agents):
+                raise UnsupportedServer("Agent discovery must include harness metadata")
             last_id = body.get("last_id")
             if not body.get("has_more") or not isinstance(last_id, str):
                 return agents
@@ -193,16 +204,26 @@ class OmnigentClient:
         body = await self._request_object("POST", "/v1/sessions", json_body=payload)
         return str(body["id"])
 
-    async def send_message(self, session_id: str, text: str) -> str | None:
+    async def send_message(self, session_id: str, text: str, *, stable_id: str | None = None) -> SendReceipt:
         event = {
             "type": "message",
             "data": {"role": "user", "content": [{"type": "input_text", "text": text}]},
         }
+        if stable_id is not None:
+            event["data"]["stable_id"] = stable_id
         body = await self._request(
             "POST", f"/v1/sessions/{quote(session_id, safe='')}/events", json_body=event
         )
-        item_id = body.get("item_id") if isinstance(body, dict) else None
-        return item_id if isinstance(item_id, str) else None
+        if not isinstance(body, dict) or not isinstance(body.get("queued"), bool):
+            raise ServerError("Message receipt is missing acceptance status")
+        return SendReceipt(
+            queued=body["queued"],
+            item_id=body.get("item_id") if isinstance(body.get("item_id"), str) else None,
+            pending_id=body.get("pending_id") if isinstance(body.get("pending_id"), str) else None,
+            denied=body.get("denied") is True,
+            rejected=body.get("rejected") is True,
+            reason=body.get("reason") if isinstance(body.get("reason"), str) else None,
+        )
 
     async def interrupt(self, session_id: str) -> None:
         await self._request(
@@ -223,9 +244,39 @@ class OmnigentClient:
             "limit": str(limit),
             "order": "desc",
             "sort_by": "updated_at",
+            "kind": "any",
         }
-        body = await self._request_object("GET", "/v1/sessions", params=params)
-        return [SessionInfo.from_json(row) for row in body.get("data") or []]
+        sessions: list[SessionInfo] = []
+        seen: set[str] = set()
+        while True:
+            body = await self._request_object("GET", "/v1/sessions", params=params)
+            rows = body.get("data") or []
+            if any("pending_elicitations_revision" not in row for row in rows):
+                raise UnsupportedServer("Session discovery requires approval revisions")
+            page = [SessionInfo.from_json(row) for row in rows]
+            sessions.extend(row for row in page if row.id not in seen)
+            seen.update(row.id for row in page)
+            if not body.get("has_more"):
+                return sessions
+            cursor = body.get("last_id")
+            if not isinstance(cursor, str) or params.get("after") == cursor:
+                raise ServerError("Session pagination did not advance")
+            params["after"] = cursor
+
+    async def session_items(self, session_id: str) -> list[dict[str, Any]]:
+        """Page chronological history; bound recovery work rather than silently truncating it."""
+        params = {"order": "asc", "limit": "100"}
+        items: list[dict[str, Any]] = []
+        for _page in range(100):
+            body = await self._request_object("GET", f"/v1/sessions/{quote(session_id, safe='')}/items", params=params)
+            items.extend(body.get("data") or [])
+            if not body.get("has_more"):
+                return items
+            cursor = body.get("last_id")
+            if not isinstance(cursor, str) or params.get("after") == cursor:
+                raise ServerError("History pagination did not advance")
+            params["after"] = cursor
+        raise ServerError("History exceeds the recovery budget; open the session in Omnigent")
 
     async def latest_assistant_text(
         self, session_id: str, *, after_item_id: str | None = None
@@ -258,6 +309,7 @@ class OmnigentClient:
                     f"{self._url}{path}",
                     headers={"Authorization": f"Bearer {token}", "Accept": "text/event-stream"},
                     timeout=_STREAM_TIMEOUT,
+                    allow_redirects=False,
                 ) as resp:
                     _LOGGER.debug("GET %s -> %s", path, resp.status)
                     if resp.status == 401:

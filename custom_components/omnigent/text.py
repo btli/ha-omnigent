@@ -17,6 +17,9 @@ _FAILURES = {
     "cancelled": "{agent}'s request was cancelled",
     "incomplete": "{agent} stopped before finishing",
     "untracked": "{agent} is still working; check Omnigent for the result",
+    "unknown": "I couldn't confirm {agent}'s result; check Omnigent before trying again",
+    "busy": "{agent} is still busy; wait for the current request to finish",
+    "denied": "Omnigent refused that request",
 }
 
 

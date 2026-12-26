@@ -37,6 +37,7 @@ from .omnigent_api import (
     LoginExpired,
     LoginTicket,
     OmnigentApiError,
+    TokenSource,
     UnsupportedServer,
     fetch_server_info,
     normalize_server_url,
@@ -138,7 +139,11 @@ class OmnigentConfigFlow(ConfigFlow, domain=DOMAIN):
         while time.monotonic() < deadline:
             credentials = await poll_login(session, self._server_url, self._ticket)
             if credentials is not None:
-                return credentials
+                if not credentials.refresh_token:
+                    raise UnsupportedServer("Home Assistant requires a refresh-capable sign-in")
+                tokens = TokenSource(session, self._server_url, credentials)
+                await tokens.force_refresh(credentials.token)
+                return tokens.credentials
             await asyncio.sleep(LOGIN_POLL_INTERVAL)
         raise LoginExpired("Sign-in timed out")
 

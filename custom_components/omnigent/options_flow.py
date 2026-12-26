@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 import voluptuous as vol
+from homeassistant.helpers import entity_registry as er
 from homeassistant.config_entries import ConfigEntryState, ConfigFlowResult, OptionsFlow
 from homeassistant.helpers.selector import (
     NumberSelector,
@@ -18,7 +19,7 @@ from homeassistant.helpers.selector import (
 )
 
 from .const import (
-    AGENT_DEFAULT_MODE,
+    AGENT_HARNESS,
     AGENT_HOST,
     AGENT_NAME,
     AGENT_PERMISSION_MODE,
@@ -26,14 +27,16 @@ from .const import (
     DEFAULT_HOME_PROJECT,
     DEFAULT_TRACK_LIMIT,
     DEFAULT_VOICE_WAIT,
+    HARNESS_DEFAULT_MODES,
+    HARNESS_PERMISSION_MODES,
     OPT_AGENTS,
     OPT_HOME_PROJECT_ID,
     OPT_HOME_PROJECT_NAME,
     OPT_NOTIFY,
     OPT_PROJECTS,
+    OPT_SATELLITES,
     OPT_TRACK_LIMIT,
     OPT_VOICE_WAIT,
-    PERMISSION_MODE_CHOICES,
     TRACK_LIMIT_MAX,
     TRACK_LIMIT_MIN,
     VOICE_WAIT_MAX,
@@ -72,6 +75,7 @@ class OmnigentOptionsFlow(OptionsFlow):
             self._hosts = await self._client.list_hosts()
         except OmnigentApiError:
             return self.async_abort(reason="cannot_connect")
+        agents = [agent for agent in agents if agent.harness in HARNESS_PERMISSION_MODES]
         self._agents = {agent.id: agent for agent in agents}
         options = self.config_entry.options
         errors: dict[str, str] = {}
@@ -92,6 +96,7 @@ class OmnigentOptionsFlow(OptionsFlow):
                     OPT_VOICE_WAIT: int(user_input[OPT_VOICE_WAIT]),
                     OPT_TRACK_LIMIT: int(user_input[OPT_TRACK_LIMIT]),
                     OPT_NOTIFY: notify,
+                    OPT_SATELLITES: list(user_input.get(OPT_SATELLITES, [])),
                 }
                 return await self.async_step_agent()
 
@@ -135,19 +140,29 @@ class OmnigentOptionsFlow(OptionsFlow):
                 vol.Optional(
                     OPT_NOTIFY, description={"suggested_value": options.get(OPT_NOTIFY) or None}
                 ): TextSelector(),
+                vol.Optional(OPT_SATELLITES, default=options.get(OPT_SATELLITES, [])): _multi_select([
+                    SelectOptionDict(value=entity.entity_id, label=entity.name or entity.entity_id)
+                    for entity in er.async_get(self.hass).entities.values()
+                    if entity.domain == "assist_satellite" and not entity.disabled
+                ]),
             }
         )
         return self.async_show_form(step_id="init", data_schema=schema, errors=errors)
 
     async def async_step_agent(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         if user_input is not None:
-            agent_id = self._pending.pop(0)
-            mode = user_input.get(AGENT_PERMISSION_MODE, AGENT_DEFAULT_MODE)
+            agent_id = self._pending[0]
+            harness = self._agents[agent_id].harness
+            mode = user_input.get(AGENT_PERMISSION_MODE)
+            if mode not in HARNESS_PERMISSION_MODES.get(harness, ()):
+                return self.async_abort(reason="unsupported_mode")
+            self._pending.pop(0)
             self._agent_settings[agent_id] = {
+                AGENT_HARNESS: harness,
                 AGENT_NAME: self._agents[agent_id].name,
                 AGENT_HOST: user_input[AGENT_HOST],
                 AGENT_WORKSPACE: str(user_input.get(AGENT_WORKSPACE) or "").strip() or None,
-                AGENT_PERMISSION_MODE: None if mode == AGENT_DEFAULT_MODE else mode,
+                AGENT_PERMISSION_MODE: mode,
             }
         if not self._pending:
             return await self._async_finish()
@@ -158,9 +173,8 @@ class OmnigentOptionsFlow(OptionsFlow):
             SelectOptionDict(value=h.host_id, label=h.name if h.online else f"{h.name} (offline)")
             for h in self._hosts
         ] + [SelectOptionDict(value=MANAGED_HOST, label="Managed sandbox")]
-        mode_options = [SelectOptionDict(value=AGENT_DEFAULT_MODE, label="Agent default")] + [
-            SelectOptionDict(value=mode, label=mode) for mode in PERMISSION_MODE_CHOICES
-        ]
+        harness = self._agents[agent_id].harness
+        mode_options = [SelectOptionDict(value=mode, label=mode) for mode in HARNESS_PERMISSION_MODES[harness]]
         default_host = current.get(AGENT_HOST) or (
             self._hosts[0].host_id if self._hosts else MANAGED_HOST
         )
@@ -174,7 +188,7 @@ class OmnigentOptionsFlow(OptionsFlow):
                 ): TextSelector(),
                 vol.Required(
                     AGENT_PERMISSION_MODE,
-                    default=current.get(AGENT_PERMISSION_MODE) or AGENT_DEFAULT_MODE,
+                    default=current.get(AGENT_PERMISSION_MODE) if current.get(AGENT_PERMISSION_MODE) in HARNESS_PERMISSION_MODES[harness] else HARNESS_DEFAULT_MODES[harness],
                 ): SelectSelector(
                     SelectSelectorConfig(options=mode_options, mode=SelectSelectorMode.DROPDOWN)
                 ),

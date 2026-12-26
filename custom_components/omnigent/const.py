@@ -20,11 +20,13 @@ OPT_HOME_PROJECT_ID: Final = "home_project_id"
 OPT_VOICE_WAIT: Final = "voice_wait_seconds"
 OPT_TRACK_LIMIT: Final = "track_limit_minutes"
 OPT_NOTIFY: Final = "notify_service"
+OPT_SATELLITES: Final = "allowed_satellites"
 
 AGENT_NAME: Final = "name"
 AGENT_HOST: Final = "host_id"
 AGENT_WORKSPACE: Final = "workspace"
 AGENT_PERMISSION_MODE: Final = "permission_mode"
+AGENT_HARNESS: Final = "harness"
 AGENT_DEFAULT_MODE: Final = "agent_default"  # select value meaning "send no permission_mode"
 
 DEFAULT_HOME_PROJECT: Final = "Home Assistant"
@@ -43,6 +45,7 @@ DEFAULT_OPTIONS: Final[dict[str, Any]] = {
     OPT_VOICE_WAIT: DEFAULT_VOICE_WAIT,
     OPT_TRACK_LIMIT: DEFAULT_TRACK_LIMIT,
     OPT_NOTIFY: "",
+    OPT_SATELLITES: [],
 }
 
 # Conversation subentries.
@@ -56,15 +59,13 @@ DEFAULT_IDLE_MINUTES: Final = 60
 APPROVAL_SKIPPING_MODES: Final = frozenset(
     {"bypassPermissions", "dontAsk", "full-access", "bypass", "yolo", "skip", "dangerous"}
 )
-PERMISSION_MODE_CHOICES: Final = (
-    "default",
-    "plan",
-    "acceptEdits",
-    "ask-for-approval",
-    "read-only",
-    "ask",
-    "normal",
-    "accept-edits",
+HARNESS_PERMISSION_MODES: Final = {
+    "claude-native": ("default", "plan", "acceptEdits"),
+    "codex-native": ("read-only", "ask-for-approval"),
+}
+HARNESS_DEFAULT_MODES: Final = {"claude-native": "default", "codex-native": "read-only"}
+PERMISSION_MODE_CHOICES: Final = tuple(
+    mode for modes in HARNESS_PERMISSION_MODES.values() for mode in modes
 )
 
 LABEL_ENTRY: Final = "ha_omnigent.entry_id"

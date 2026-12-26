@@ -61,7 +61,7 @@ class PendingApprovalsSensor(_TrackerSensor):
 
     @property
     def native_value(self) -> int:
-        return len(self._tracker.approvals)
+        return sum(int(approval.get("count", "1")) for approval in self._tracker.approvals.values())
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:

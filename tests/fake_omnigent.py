@@ -44,6 +44,9 @@ class FakeSession:
     status: str = "idle"
     runner_online: bool | None = True
     pending_approvals: int = 0
+    harness: str = "claude-native"
+    permission_mode: str = "default"
+    pending_revision: int = 0
     items: list[dict[str, Any]] = field(default_factory=list)
     events: list[dict[str, Any]] = field(default_factory=list)
     replies: deque[Reply] = field(default_factory=deque)
@@ -61,6 +64,9 @@ class FakeSession:
             "runner_online": self.runner_online,
             "created_at": 1,
             "pending_elicitations_count": self.pending_approvals,
+            "pending_elicitations_revision": self.pending_revision,
+            "harness": self.harness,
+            "permission_mode": self.permission_mode,
         }
 
 
@@ -80,9 +86,10 @@ class FakeOmnigent:
                 "id": "agent-claude",
                 "name": "Claude",
                 "description": "Coding agent",
+                "harness": "claude-native",
                 "created_at": 1,
             },
-            {"id": "agent-codex", "name": "Codex", "description": None, "created_at": 1},
+            {"id": "agent-codex", "name": "Codex", "description": None, "created_at": 1, "harness": "codex-native"},
         ]
         self.agent_page_size = 100
         self.hosts: list[dict[str, Any]] = [
@@ -102,6 +109,8 @@ class FakeOmnigent:
         self.reject_refresh = False
         self.deny_all = False
         self.refresh_calls = 0
+        self.next_receipt: dict[str, Any] | None = None
+        self.session_page_size = 100
         self.revoked: list[str] = []
         self.next_status: tuple[int, dict[str, str]] | None = None
         self.omit_item_id = (
@@ -187,6 +196,8 @@ class FakeOmnigent:
             title=title,
             status=status,
             runner_online=runner_online,
+            harness=agent["harness"],
+            permission_mode="read-only" if agent["harness"] == "codex-native" else "default",
         )
         self.sessions[session.id] = session
         return session
@@ -386,7 +397,12 @@ class FakeOmnigent:
         rows = [
             s.row() for s in self.sessions.values() if project is None or s.project_id == project
         ]
-        return web.json_response({"object": "list", "data": rows, "has_more": False})
+        after = request.query.get("after")
+        if after:
+            rows = rows[next(index for index, row in enumerate(rows) if row["id"] == after) + 1:]
+        limit = min(int(request.query.get("limit", "50")), self.session_page_size)
+        page = rows[:limit]
+        return web.json_response({"object": "list", "data": page, "has_more": len(rows) > limit, "last_id": page[-1]["id"] if page else None})
 
     async def _create_session(self, request: web.Request) -> web.Response:
         self._user(request)
@@ -397,6 +413,7 @@ class FakeOmnigent:
             agent_id=body["agent_id"],
             title=body.get("title") or "Untitled",
         )
+        session.permission_mode = body.get("permission_mode") or session.permission_mode
         return web.json_response(session.row(), status=201)
 
     async def _get_session(self, request: web.Request) -> web.Response:
@@ -410,6 +427,10 @@ class FakeOmnigent:
         session.events.append(body)
         if body["type"] == "interrupt":
             return web.json_response({"queued": False}, status=202)
+        if self.next_receipt is not None:
+            receipt, self.next_receipt = self.next_receipt, None
+            self.emit(session.id, "response.completed", {"response": {"id": "deny-sentinel", "output": []}})
+            return web.json_response(receipt, status=202)
         item_id = self._next_id("item")
         text = body["data"]["content"][0]["text"]
         session.items.append(
@@ -421,9 +442,15 @@ class FakeOmnigent:
             }
         )
         session.status = "running"
+        self.emit(session.id, "session.input.consumed", {"data": {
+            "item_id": item_id, "cleared_pending_id": f"pending-{item_id}" if self.omit_item_id else None,
+            "type": "message", "data": {"role": "user"},
+        }})
+        response_id = self._next_id("resp")
+        self.emit(session.id, "response.created", {"response": {"id": response_id}})
         reply = session.replies.popleft() if session.replies else self.default_reply
         if reply is not None:
-            task = asyncio.create_task(self._play(session, reply))
+            task = asyncio.create_task(self._play(session, reply, response_id))
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
         if self.omit_item_id:
@@ -432,7 +459,7 @@ class FakeOmnigent:
             )
         return web.json_response({"queued": True, "item_id": item_id}, status=202)
 
-    async def _play(self, session: FakeSession, reply: Reply) -> None:
+    async def _play(self, session: FakeSession, reply: Reply, response_id: str) -> None:
         async with session.lock:
             await asyncio.sleep(reply.delay)
             for delta in reply.deltas:
@@ -458,7 +485,7 @@ class FakeOmnigent:
                 else []
             )
             response = {
-                "id": self._next_id("resp"),
+                "id": response_id,
                 "status": reply.status,
                 "output": output,
                 "error": {"message": reply.error} if reply.error else None,
@@ -471,8 +498,12 @@ class FakeOmnigent:
         items = list(session.items)
         if request.query.get("order") == "desc":
             items.reverse()
+        after = request.query.get("after")
+        if after:
+            items = items[next(index for index, item in enumerate(items) if item["id"] == after) + 1:]
         limit = int(request.query.get("limit", "100"))
-        return web.json_response({"object": "list", "data": items[:limit], "has_more": False})
+        page = items[:limit]
+        return web.json_response({"object": "list", "data": page, "has_more": len(items) > limit, "last_id": page[-1]["id"] if page else None})
 
     async def _stream(self, request: web.Request) -> web.StreamResponse:
         self._user(request)

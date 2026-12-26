@@ -16,11 +16,13 @@ from homeassistant.core import (
 )
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.service import async_register_admin_service
 
 from .const import DOMAIN, LLM_REPLY_LIMIT
 from .error_map import to_ha_error
 from .omnigent_api import AuthExpired, OmnigentApiError
 from .policy import PolicyDenied
+from .session_tracker import SessionBusy
 
 if TYPE_CHECKING:
     from . import OmnigentConfigEntry
@@ -78,6 +80,8 @@ async def _run[T](
 ) -> T:
     try:
         return await work()
+    except SessionBusy as err:
+        return {"status": "busy", "handle": err.handle, "reply": None, "error": str(err)}
     except AuthExpired as err:
         entry.async_start_reauth(hass)
         raise to_ha_error(err) from err
@@ -109,10 +113,11 @@ async def _start_session(call: ServiceCall) -> ServiceResponse:
     agent_id = _agent_id(tracker, call.data[ATTR_AGENT])
 
     async def work() -> dict[str, Any]:
+        principal = await tracker.policy.async_check_caller(call.hass, call.context, surface="action")
         session_id = await tracker.start_session(agent_id)
         result: dict[str, Any] = {"session_id": session_id, "url": tracker.session_url(session_id)}
         if message := call.data.get(ATTR_MESSAGE):
-            handle = await tracker.start_turn(session_id, message, origin="action")
+            handle = await tracker.start_turn(session_id, message, origin="action", principal=principal)
             result["handle"] = handle.handle
         return result
 
@@ -128,10 +133,11 @@ async def _send_message(call: ServiceCall) -> ServiceResponse:
         raise ServiceValidationError("Give either session_id or agent.")
 
     async def work() -> dict[str, Any]:
+        principal = await tracker.policy.async_check_caller(call.hass, call.context, surface="action")
         target = (
             session_id if session_id is not None else await tracker.start_session(str(agent_id))
         )
-        handle = await tracker.start_turn(target, call.data[ATTR_MESSAGE], origin="action")
+        handle = await tracker.start_turn(target, call.data[ATTR_MESSAGE], origin="action", principal=principal)
         await handle.wait(call.data[ATTR_WAIT])
         return _turn_response(tracker, handle.state)
 
@@ -142,18 +148,19 @@ async def _get_status(call: ServiceCall) -> ServiceResponse:
     entry = _entry(call.hass, call)
     tracker = entry.runtime_data.tracker
     if handle := call.data.get(ATTR_HANDLE):
-        state = tracker.get_turn(handle)
-        if state is None:
-            raise ServiceValidationError("Unknown request handle; it may have expired.")
-        return {
-            **_turn_response(tracker, state),
-            "pending_approvals": int(state.session_id in tracker.approvals),
-        }
+        async def read_handle() -> dict[str, Any]:
+            principal = await tracker.policy.async_check_caller(call.hass, call.context, surface="action")
+            state = await tracker.read_turn(handle, principal)
+            if state is None:
+                raise ServiceValidationError("Unknown request handle; it may have expired.")
+            return {**_turn_response(tracker, state), "pending_approvals": int(state.session_id in tracker.approvals)}
+        return await _run(call.hass, entry, read_handle)
     session_id = call.data.get(ATTR_SESSION_ID)
     if session_id is None:
         raise ServiceValidationError("Give either handle or session_id.")
 
     async def work() -> dict[str, Any]:
+        await tracker.policy.async_check_caller(call.hass, call.context, surface="action")
         info, text = await tracker.read_session(session_id)
         return {
             "session_id": session_id,
@@ -168,21 +175,24 @@ async def _get_status(call: ServiceCall) -> ServiceResponse:
 
 @callback
 def async_setup_services(hass: HomeAssistant) -> None:
-    hass.services.async_register(
+    async_register_admin_service(
+        hass,
         DOMAIN,
         "start_session",
         _start_session,
         schema=START_SCHEMA,
         supports_response=SupportsResponse.OPTIONAL,
     )
-    hass.services.async_register(
+    async_register_admin_service(
+        hass,
         DOMAIN,
         "send_message",
         _send_message,
         schema=SEND_SCHEMA,
         supports_response=SupportsResponse.OPTIONAL,
     )
-    hass.services.async_register(
+    async_register_admin_service(
+        hass,
         DOMAIN,
         "get_status",
         _get_status,

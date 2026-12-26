@@ -43,6 +43,7 @@ class Credentials:
     expires_at: float
     refresh_token: str | None = None
     refresh_expires_at: float | None = None
+    grant_bound: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -55,6 +56,7 @@ class Credentials:
             expires_at=float(data["expires_at"]),
             refresh_token=_optional_str(data.get("refresh_token")),
             refresh_expires_at=_optional_float(data.get("refresh_expires_at")),
+            grant_bound=data.get("grant_bound") is True,
         )
 
 
@@ -74,6 +76,7 @@ class Agent:
     id: str
     name: str
     description: str | None
+    harness: str | None = None
 
     @classmethod
     def from_json(cls, data: Mapping[str, Any]) -> Agent:
@@ -81,6 +84,7 @@ class Agent:
             id=str(data["id"]),
             name=str(data["name"]),
             description=_optional_str(data.get("description")),
+            harness=_optional_str(data.get("harness")),
         )
 
 
@@ -122,6 +126,10 @@ class SessionInfo:
     project_id: str | None
     runner_online: bool | None
     pending_approvals: int
+    harness: str | None = None
+    permission_mode: str | None = None
+    pending_revision: int = 0
+    pending_input_ids: tuple[str, ...] = ()
 
     @classmethod
     def from_json(cls, data: Mapping[str, Any]) -> SessionInfo:
@@ -139,4 +147,24 @@ class SessionInfo:
             project_id=_optional_str(data.get("project_id")),
             runner_online=online if isinstance(online, bool) else None,
             pending_approvals=count,
+            harness=_optional_str(data.get("harness")),
+            permission_mode=_optional_str(data.get("permission_mode")),
+            pending_revision=int(data.get("pending_elicitations_revision") or 0),
+            pending_input_ids=tuple(
+                str(item["pending_id"])
+                for item in data.get("pending_inputs") or []
+                if isinstance(item, dict) and isinstance(item.get("pending_id"), str)
+            ),
         )
+
+
+@dataclass(frozen=True, slots=True)
+class SendReceipt:
+    """Acceptance is distinct from persistence, execution and completion."""
+
+    queued: bool
+    item_id: str | None = None
+    pending_id: str | None = None
+    denied: bool = False
+    rejected: bool = False
+    reason: str | None = None
