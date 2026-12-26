@@ -1,0 +1,161 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to Omnigent",
+        "description": "Enter the address of your Omnigent server.",
+        "data": { "server_url": "Server URL" },
+        "data_description": { "server_url": "For example {example_url}" }
+      },
+      "reauth_confirm": {
+        "title": "Sign in to Omnigent again",
+        "description": "Your Omnigent sign-in has ended. Select Submit to sign in again."
+      },
+      "login_expired": {
+        "title": "Sign-in expired",
+        "description": "The sign-in request expired or was denied. Select Submit to try again."
+      },
+      "login_failed": {
+        "title": "Sign-in failed",
+        "description": "Home Assistant couldn't finish signing in to Omnigent. Select Submit to try again."
+      }
+    },
+    "progress": {
+      "wait_for_login": "Open {login_url}, sign in, and confirm the code **{user_code}**. This page continues once you approve."
+    },
+    "error": {
+      "cannot_connect": "Can't reach the server.",
+      "invalid_url": "Enter a full address that starts with http:// or https://.",
+      "not_omnigent": "That address isn't an Omnigent server.",
+      "unsupported_auth_mode": "This server doesn't use single sign-on (OIDC). Home Assistant can only sign in to OIDC servers."
+    },
+    "abort": {
+      "already_configured": "This Omnigent account is already set up.",
+      "already_in_progress": "Sign-in for this server is already in progress.",
+      "cannot_connect": "Can't reach the server.",
+      "login_failed": "Home Assistant couldn't start signing in.",
+      "reauth_successful": "Signed in again.",
+      "wrong_account": "Sign in with the same account you used before."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "What Home Assistant may use",
+        "data": {
+          "agents": "Agents Home Assistant may start",
+          "projects": "Projects whose sessions Home Assistant may message",
+          "home_project_name": "Project for sessions Home Assistant starts",
+          "voice_wait_seconds": "Seconds to wait before a holding reply",
+          "track_limit_minutes": "Minutes to follow a background request",
+          "notify_service": "Notify service for results and approvals (optional)"
+        },
+        "data_description": { "notify_service": "For example mobile_app_my_phone" }
+      },
+      "agent": {
+        "title": "Launch settings for {agent}",
+        "data": {
+          "host_id": "Host",
+          "workspace": "Workspace folder (optional)",
+          "permission_mode": "Permission mode"
+        }
+      }
+    },
+    "error": { "unknown_notify": "No notify service by that name." },
+    "abort": {
+      "cannot_connect": "Can't reach the server.",
+      "not_loaded": "Omnigent isn't connected right now. Try again once the integration has loaded."
+    }
+  },
+  "config_subentries": {
+    "conversation": {
+      "initiate_flow": {
+        "user": "Add conversation agent",
+        "reconfigure": "Reconfigure conversation agent"
+      },
+      "entry_type": "Conversation agent",
+      "step": {
+        "user": {
+          "title": "Omnigent conversation agent",
+          "data": {
+            "name": "Name",
+            "agent_id": "Omnigent agent",
+            "idle_minutes": "Start a new session after this many idle minutes",
+            "allowed_users": "Only these users (applies to chat; voice has no user)"
+          }
+        },
+        "reconfigure": {
+          "title": "Omnigent conversation agent",
+          "data": {
+            "name": "Name",
+            "agent_id": "Omnigent agent",
+            "idle_minutes": "Start a new session after this many idle minutes",
+            "allowed_users": "Only these users (applies to chat; voice has no user)"
+          }
+        }
+      },
+      "abort": {
+        "no_agents": "Allow at least one agent in the integration options first.",
+        "reconfigure_successful": "Saved."
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "active_turns": { "name": "Active requests" },
+      "pending_approvals": { "name": "Pending approvals" }
+    },
+    "binary_sensor": { "connected": { "name": "Connected" } },
+    "event": {
+      "activity": {
+        "name": "Activity",
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "turn_finished": "Request finished",
+              "turn_failed": "Request failed",
+              "approval_needed": "Approval needed"
+            }
+          }
+        }
+      }
+    }
+  },
+  "issues": {
+    "signin_expiring": {
+      "title": "Omnigent sign-in ends soon",
+      "description": "The Omnigent sign-in for {title} ends on {date}. Home Assistant will then ask you to sign in again."
+    }
+  },
+  "services": {
+    "start_session": {
+      "name": "Start session",
+      "description": "Starts a new Omnigent session with an allowed agent, optionally with a first message.",
+      "fields": {
+        "config_entry_id": { "name": "Omnigent account", "description": "Needed only when more than one account is set up." },
+        "agent": { "name": "Agent", "description": "Name or ID of an allowed agent." },
+        "message": { "name": "Message", "description": "Optional first message." }
+      }
+    },
+    "send_message": {
+      "name": "Send message",
+      "description": "Sends a message to a session, or to a new session with an allowed agent, and optionally waits for the reply.",
+      "fields": {
+        "config_entry_id": { "name": "Omnigent account", "description": "Needed only when more than one account is set up." },
+        "session_id": { "name": "Session ID", "description": "An existing session Home Assistant may message." },
+        "agent": { "name": "Agent", "description": "Name or ID of an allowed agent, used when no session is given." },
+        "message": { "name": "Message", "description": "What to send." },
+        "wait": { "name": "Wait", "description": "Seconds to wait for the reply before returning." }
+      }
+    },
+    "get_status": {
+      "name": "Get status",
+      "description": "Returns the status and latest reply of a request or session.",
+      "fields": {
+        "config_entry_id": { "name": "Omnigent account", "description": "Needed only when more than one account is set up." },
+        "handle": { "name": "Request handle", "description": "The handle returned by Send message." },
+        "session_id": { "name": "Session ID", "description": "A session Home Assistant may read." }
+      }
+    }
+  }
+}

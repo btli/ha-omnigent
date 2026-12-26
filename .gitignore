@@ -1,0 +1,32 @@
+# Secrets: never commit
+.env
+.env.*
+*.local.md
+secrets/
+*.key
+*.pem
+*.token
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+
+# Tooling caches and local agent state
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.worktrees/
+.superpowers/
+.isaac/
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
